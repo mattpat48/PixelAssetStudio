@@ -1,0 +1,73 @@
+{
+  "id": "generic_pixel",
+  "name": "Generic 2D Pixel Game",
+  "description": "Standard resolutions and presets for general 2D pixel art games.",
+  "default_palette": "endesga_32",
+  "presets": {
+    "ui_button": {
+      "width": 96,
+      "height": 32,
+      "frame_count": 2,
+      "grid_scale": 2
+    },
+    "ui_panel": {
+      "width": 128,
+      "height": 128,
+      "grid_scale": 2
+    },
+    "tile": {
+      "width": 64,
+      "height": 64
+    },
+    "icon": {
+      "width": 64,
+      "height": 64
+    },
+    "building": {
+      "width": 160,
+      "height": 160
+    },
+    "background": {
+      "width": 360,
+      "height": 640
+    }
+  },
+  "rarities": [
+    {
+      "id": "common",
+      "name": "Common",
+      "primary_hex": "#A8B5C2",
+      "secondary_hex": "#7D5A3C",
+      "accent_hex": "#D0E0EE",
+      "overlay": "none",
+      "outline_hex": "#1B1A24"
+    },
+    {
+      "id": "rare",
+      "name": "Rare (Ice)",
+      "primary_hex": "#6CE5FF",
+      "secondary_hex": "#3A5F8A",
+      "accent_hex": "#E2FAFF",
+      "overlay": "frost",
+      "outline_hex": "#162842"
+    },
+    {
+      "id": "epic",
+      "name": "Epic (Poison/Syrup)",
+      "primary_hex": "#C85CFF",
+      "secondary_hex": "#4D2C6E",
+      "accent_hex": "#FF7AE0",
+      "overlay": "drip",
+      "outline_hex": "#241136"
+    },
+    {
+      "id": "legendary",
+      "name": "Legendary (Gold)",
+      "primary_hex": "#FFD24A",
+      "secondary_hex": "#8F3B2B",
+      "accent_hex": "#FFF7A8",
+      "overlay": "glow",
+      "outline_hex": "#3B1D11"
+    }
+  ]
+}

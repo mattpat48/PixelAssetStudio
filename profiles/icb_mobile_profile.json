@@ -1,0 +1,90 @@
+{
+  "id": "icb_mobile_profile",
+  "name": "ICB Mobile (Ice Cream Battle)",
+  "description": "Configured resolutions, 2-frame button spritesheets, and gelato rarity tiers for Ice Cream Battle.",
+  "default_palette": "icb_gelato_32",
+  "presets": {
+    "ui_button": {
+      "width": 110,
+      "height": 80,
+      "sheet_width": 220,
+      "sheet_height": 80,
+      "logical_width": 110,
+      "logical_height": 40,
+      "frame_count": 2,
+      "grid_scale": 2
+    },
+    "ui_panel": {
+      "width": 128,
+      "height": 128,
+      "grid_scale": 2
+    },
+    "tile": {
+      "width": 64,
+      "height": 64
+    },
+    "icon": {
+      "width": 64,
+      "height": 64
+    },
+    "building": {
+      "width": 160,
+      "height": 160
+    },
+    "background": {
+      "width": 270,
+      "height": 480
+    },
+    "background_hd": {
+      "width": 540,
+      "height": 960
+    }
+  },
+  "rarities": [
+    {
+      "id": "cold",
+      "name": "Cold",
+      "primary_hex": "#C8E9FF",
+      "secondary_hex": "#C88A51",
+      "accent_hex": "#FFFFFF",
+      "overlay": "none",
+      "outline_hex": "#2A1E2E"
+    },
+    {
+      "id": "frozen",
+      "name": "Frozen",
+      "primary_hex": "#66D9FF",
+      "secondary_hex": "#5E7EA8",
+      "accent_hex": "#E6FFFF",
+      "overlay": "frost",
+      "outline_hex": "#1B2E4B"
+    },
+    {
+      "id": "licked",
+      "name": "Licked",
+      "primary_hex": "#FF8AB8",
+      "secondary_hex": "#D99457",
+      "accent_hex": "#7AE8B8",
+      "overlay": "metallic",
+      "outline_hex": "#3B1E32"
+    },
+    {
+      "id": "bitten",
+      "name": "Bitten",
+      "primary_hex": "#FFBA52",
+      "secondary_hex": "#8C4A32",
+      "accent_hex": "#FF5983",
+      "overlay": "glow",
+      "outline_hex": "#381B18"
+    },
+    {
+      "id": "dripping",
+      "name": "Dripping",
+      "primary_hex": "#D76BFF",
+      "secondary_hex": "#6A2B4E",
+      "accent_hex": "#FFED75",
+      "overlay": "drip",
+      "outline_hex": "#26122E"
+    }
+  ]
+}

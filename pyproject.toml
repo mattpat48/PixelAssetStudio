@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pixel-studio"
+version = "1.0.0"
+description = "PixelAssetStudio — Standalone GTK 3 Pixel Art Asset Generator & AI Cleaner Suite"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [
+    {name = "PixelAssetStudio"}
+]
+dependencies = [
+    "Pillow>=9.0.0",
+    "numpy>=1.22.0",
+    "scipy>=1.8.0",
+    "scikit-learn>=1.0.0",
+]
+
+[project.scripts]
+pixel-studio = "pixel_studio.main:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
