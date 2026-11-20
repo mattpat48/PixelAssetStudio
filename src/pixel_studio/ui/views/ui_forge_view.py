@@ -234,6 +234,14 @@ class UIForgeView(Gtk.Box):
         self.refresh_preview()
         return False
 
+    def _is_active_on_canvas(self) -> bool:
+        parent = self.get_parent()
+        if isinstance(parent, Gtk.Stack):
+            vis = parent.get_visible_child()
+            if vis is not None and vis is not self:
+                return False
+        return True
+
     def refresh_preview(self) -> None:
         base_c = _gdk_to_rgb(self.btn_base.get_rgba())
         acc_c = _gdk_to_rgb(self.btn_accent.get_rgba())
@@ -272,13 +280,15 @@ class UIForgeView(Gtk.Box):
             self.current_slice9 = compute_slice9_insets(self.spec)
             frame_count = 2 if self.spec.kind == "button_2state_sheet" else 1
 
-        self.canvas.show_slice9_guides = self.chk_s9_guides.get_active()
-        self.canvas.set_image(
-            self.current_image,
-            slice9=self.current_slice9,
-            frame_count=frame_count,
-            palette_limit=len(self.palette),
-        )
+        if self._is_active_on_canvas():
+            self.canvas.show_slice9_guides = self.chk_s9_guides.get_active()
+            self.canvas.set_image(
+                self.current_image,
+                before_img=self.imported_kit,
+                slice9=self.current_slice9,
+                frame_count=frame_count,
+                palette_limit=len(self.palette),
+            )
 
     def _on_import_ui_kit(self, _btn: Gtk.Button) -> None:
         parent = self.get_toplevel()

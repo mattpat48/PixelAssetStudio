@@ -157,9 +157,23 @@ def quantize_to_palette(
             for x in range(w):
                 if not row_mask[x]:
                     continue
-                old_r = float(np.clip(work[y, x, 0], 0.0, 255.0))
-                old_g = float(np.clip(work[y, x, 1], 0.0, 255.0))
-                old_b = float(np.clip(work[y, x, 2], 0.0, 255.0))
+                old_r = float(work[y, x, 0])
+                if old_r < 0.0:
+                    old_r = 0.0
+                elif old_r > 255.0:
+                    old_r = 255.0
+
+                old_g = float(work[y, x, 1])
+                if old_g < 0.0:
+                    old_g = 0.0
+                elif old_g > 255.0:
+                    old_g = 255.0
+
+                old_b = float(work[y, x, 2])
+                if old_b < 0.0:
+                    old_b = 0.0
+                elif old_b > 255.0:
+                    old_b = 255.0
 
                 idx = lut[int(old_r) >> 3, int(old_g) >> 3, int(old_b) >> 3]
                 new_c = pal_float[idx]

@@ -59,19 +59,33 @@ class TestPatternForge(unittest.TestCase):
         self.assertEqual(final_err, 0.0)
 
     def test_generate_tile_variants_distinct_and_seamless(self) -> None:
-        spec = TileSpec(pattern_type="sprinkles", tile_size=48, seed=7)
-        variants = generate_tile_variants(spec, count=4, palette=self.palette)
-        self.assertEqual(len(variants), 4)
+        for pat_key in PATTERN_TYPES:
+            spec = TileSpec(pattern_type=pat_key, tile_size=48, seed=7)
+            variants = generate_tile_variants(spec, count=4, palette=self.palette)
+            self.assertEqual(len(variants), 4)
 
-        arrays = [np.asarray(v, dtype=np.uint8) for v in variants]
-        for idx, v_img in enumerate(variants):
-            self.assertEqual(v_img.size, (48, 48))
-            self.assertEqual(compute_seam_error(v_img), 0.0)
-            if idx > 0:
-                self.assertFalse(
-                    np.array_equal(arrays[0], arrays[idx]),
-                    f"Variant {idx} is identical to variant 0",
-                )
+            arrays = [np.asarray(v, dtype=np.uint8) for v in variants]
+            for idx, v_img in enumerate(variants):
+                self.assertEqual(v_img.size, (48, 48))
+                self.assertEqual(compute_seam_error(v_img), 0.0)
+                for j in range(idx):
+                    self.assertFalse(
+                        np.array_equal(arrays[j], arrays[idx]),
+                        f"Pattern {pat_key!r}: variant {idx} is identical to variant {j}",
+                    )
+
+    def test_make_image_seamless_non_square_prime_dimensions(self) -> None:
+        rng = np.random.default_rng(77)
+        arr = rng.integers(0, 256, size=(251, 137, 4), dtype=np.uint8)
+        arr[..., 3] = 255
+        prime_img = Image.fromarray(arr, mode="RGBA")
+        seamless_orig = make_image_seamless(prime_img, blend_width=0.35, target_size=None)
+        self.assertEqual(seamless_orig.size, (137, 251))
+        self.assertEqual(compute_seam_error(seamless_orig), 0.0)
+
+        seamless_64 = make_image_seamless(prime_img, blend_width=0.35, target_size=64, palette=self.palette)
+        self.assertEqual(seamless_64.size, (64, 64))
+        self.assertEqual(compute_seam_error(seamless_64), 0.0)
 
     def test_render_tiled_preview_3x3(self) -> None:
         spec = TileSpec(pattern_type="waffle", tile_size=32)

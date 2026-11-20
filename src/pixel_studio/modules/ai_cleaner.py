@@ -189,6 +189,8 @@ def _fit_aspect_before_snap(
     cropped = img.crop((x0, y0, x1, y1))
 
     # Pad to target aspect ratio so grid snapping preserves proportions
+    max_safe_pad = max(0, min(out_w, out_h) // 4)
+    padding = max(0, min(int(padding), max_safe_pad))
     cw, ch = cropped.size
     avail_w = max(1, out_w - 2 * padding)
     avail_h = max(1, out_h - 2 * padding)
@@ -220,14 +222,37 @@ def clean_ai_image(
     Execute the complete non-destructive AI & Image Cleaner pipeline on `img`
     according to `recipe`.
     """
+    norm_dither = _normalize_dither_mode(recipe.dither_mode)
+    do_quantize = bool(recipe.quantize_enabled and norm_dither != "none")
+
     # Resolve palette if quantization is enabled and no explicit Palette object was passed
     active_palette = palette
-    if active_palette is None and recipe.quantize_enabled and recipe.palette_id:
+    if active_palette is None and do_quantize and recipe.palette_id:
         all_pals = load_all_palettes()
         active_palette = all_pals.get(recipe.palette_id) or next(iter(all_pals.values()), None)
+    if active_palette is None:
+        do_quantize = False
+
+    resample_nearest = getattr(Image, "Resampling", Image).NEAREST
+
+    # Cap huge multi-megapixel inputs (e.g. 2048x2048 or 4096x4096 AI generations) using
+    # mixell-free nearest-neighbor subsampling before full-frame CIELAB floodfill/EDT
+    src_img = img.convert("RGBA")
+    if not recipe.auto_detect_block_size:
+        gw_hint = recipe.snap_grid_w if recipe.snap_grid_w > 0 else recipe.target_w
+        gh_hint = recipe.snap_grid_h if recipe.snap_grid_h > 0 else recipe.target_h
+        max_work_dim = max(768, max(gw_hint, gh_hint) * 4)
+    else:
+        max_work_dim = max(1024, max(recipe.target_w, recipe.target_h) * 6)
+
+    if max(src_img.width, src_img.height) > max_work_dim:
+        scale_down = max_work_dim / float(max(src_img.width, src_img.height))
+        pre_w = max(1, int(round(src_img.width * scale_down)))
+        pre_h = max(1, int(round(src_img.height * scale_down)))
+        src_img = src_img.resize((pre_w, pre_h), resample=resample_nearest)
 
     # Step 1: Pre-quantization color grading
-    work = _apply_color_grading(img, recipe)
+    work = _apply_color_grading(src_img, recipe)
 
     # Step 2: Background removal & edge defringing
     if recipe.bg_mode == "corner_floodfill":
@@ -257,7 +282,12 @@ def clean_ai_image(
     extra_margin = recipe.outline_thickness + (
         max(abs(recipe.shadow_offset[0]), abs(recipe.shadow_offset[1])) if recipe.drop_shadow else 0
     )
-    eff_padding = recipe.padding + extra_margin if recipe.resize_mode == "autocrop_fit" else 0
+    max_safe_pad = max(0, min(recipe.target_w, recipe.target_h) // 4)
+    eff_padding = (
+        min(recipe.padding + extra_margin, max_safe_pad)
+        if recipe.resize_mode == "autocrop_fit"
+        else 0
+    )
 
     # Step 3: Aspect fit & Anti-Mixell Grid Snap
     work = _fit_aspect_before_snap(
@@ -285,7 +315,6 @@ def clean_ai_image(
             alpha_cutoff=recipe.alpha_cutoff,
         )
 
-    resample_nearest = getattr(Image, "Resampling", Image).NEAREST
     if work.size != (recipe.target_w, recipe.target_h):
         if recipe.resize_mode == "autocrop_fit":
             work = autocrop_and_pad(
@@ -298,11 +327,11 @@ def clean_ai_image(
             work = work.resize((recipe.target_w, recipe.target_h), resample=resample_nearest)
 
     # Step 4: Shared Palette Quantization & Dithering
-    if recipe.quantize_enabled and active_palette is not None and recipe.dither_mode.lower() != "none":
+    if do_quantize and active_palette is not None:
         work = quantize_to_palette(
             work,
             palette=active_palette,
-            dither_mode=recipe.dither_mode,
+            dither_mode=norm_dither,
             alpha_cutoff=recipe.alpha_cutoff,
             dither_strength=recipe.dither_strength,
         )
@@ -310,7 +339,7 @@ def clean_ai_image(
     # Step 5: Pixel-Art Finishing (Outline, Drop Shadow, and Final Scale)
     if recipe.outline_thickness > 0:
         fixed_rgb = hex_to_rgb(recipe.outline_fixed_hex)
-        if recipe.quantize_enabled and active_palette is not None and recipe.dither_mode.lower() != "none":
+        if do_quantize and active_palette is not None:
             fixed_rgb = active_palette.nearest_color(fixed_rgb)
 
         mode_str: Literal["dark_tint", "auto_dark", "fixed", "fixed_hex"] = (
@@ -326,7 +355,7 @@ def clean_ai_image(
 
     if recipe.drop_shadow:
         shadow_rgb = (20, 15, 30)
-        if recipe.quantize_enabled and active_palette is not None and recipe.dither_mode.lower() != "none":
+        if do_quantize and active_palette is not None:
             shadow_rgb = active_palette.darkest_color()
         work = apply_drop_shadow(
             work,
@@ -335,7 +364,7 @@ def clean_ai_image(
         )
 
     # Ensure adaptive outline pixels also adhere strictly to the active palette & binary alpha
-    if recipe.quantize_enabled and active_palette is not None and recipe.dither_mode.lower() != "none":
+    if do_quantize and active_palette is not None:
         work = quantize_to_palette(
             work,
             palette=active_palette,

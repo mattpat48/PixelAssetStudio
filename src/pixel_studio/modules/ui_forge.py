@@ -402,21 +402,26 @@ def render_9slice_preview(
     """
     rgba = img.convert("RGBA")
     total_w, total_h = rgba.size
-    fw = total_w // max(1, frame_count)
-    fh = total_h
+    fw = max(1, total_w // max(1, frame_count))
+    fh = max(1, total_h)
     frame = rgba.crop((0, 0, fw, fh))
+    resample_nearest = getattr(Image, "Resampling", Image).NEAREST
+
+    if fw < 3 or fh < 3:
+        return frame.resize((max(1, int(target_w)), max(1, int(target_h))), resample=resample_nearest)
 
     left, top, right, bottom = slice9
-    left = int(np.clip(left, 1, fw // 2 - 1))
-    right = int(np.clip(right, 1, fw // 2 - 1))
-    top = int(np.clip(top, 1, fh // 2 - 1))
-    bottom = int(np.clip(bottom, 1, fh // 2 - 1))
+    max_x_in = max(1, (fw - 1) // 2)
+    max_y_in = max(1, (fh - 1) // 2)
+    left = int(np.clip(left, 1, max_x_in))
+    right = int(np.clip(right, 1, max_x_in))
+    top = int(np.clip(top, 1, max_y_in))
+    bottom = int(np.clip(bottom, 1, max_y_in))
 
     target_w = max(left + right + 2, int(target_w))
     target_h = max(top + bottom + 2, int(target_h))
 
     out = Image.new("RGBA", (target_w, target_h), (0, 0, 0, 0))
-    resample_nearest = getattr(Image, "Resampling", Image).NEAREST
 
     src_cx = fw - left - right
     src_cy = fh - top - bottom

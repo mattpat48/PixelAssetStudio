@@ -92,6 +92,43 @@ class TestAICleaner(unittest.TestCase):
                 with Image.open(out_png) as res_img:
                     self.assertEqual(res_img.size, (64, 64))
 
+    def test_small_target_with_large_padding_and_none_keep_rgba_dither(self) -> None:
+        # Small 16x16 target with padding=4, outline_thickness=2, drop_shadow=True must not overflow
+        src = self._make_synthetic_highres_ai_image()
+        small_rec = CleanerRecipe(
+            target_w=16,
+            target_h=16,
+            padding=4,
+            outline_thickness=2,
+            drop_shadow=True,
+            dither_mode="None (keep RGBA)",
+        )
+        small_out = clean_ai_image(src, recipe=small_rec, palette=self.palette)
+        self.assertEqual(small_out.size, (16, 16))
+        s_arr = np.asarray(small_out, dtype=np.uint8)
+        self.assertGreater(int(np.count_nonzero(s_arr[..., 3] == 255)), 16)
+
+        # Verify dither_mode="None (keep RGBA)" preserves off-palette RGB values
+        off_pal_color = (12, 234, 56, 255)
+        self.assertNotIn(off_pal_color[:3], self.palette.rgb_set)
+        custom_arr = np.zeros((32, 32, 4), dtype=np.uint8)
+        custom_arr[8:24, 8:24] = off_pal_color
+        custom_img = Image.fromarray(custom_arr, mode="RGBA")
+        keep_rec = CleanerRecipe(
+            target_w=32,
+            target_h=32,
+            resize_mode="contain_pad",
+            bg_mode="none",
+            snap_enabled=False,
+            quantize_enabled=True,
+            dither_mode="None (keep RGBA)",
+            outline_thickness=0,
+            drop_shadow=False,
+        )
+        kept = clean_ai_image(custom_img, recipe=keep_rec, palette=self.palette)
+        k_arr = np.asarray(kept, dtype=np.uint8)
+        self.assertEqual(tuple(k_arr[16, 16, :3]), off_pal_color[:3])
+
 
 if __name__ == "__main__":
     unittest.main()

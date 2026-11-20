@@ -95,6 +95,33 @@ class TestGearForge(unittest.TestCase):
             for p in pngs:
                 self.assertTrue(p.is_file())
 
+    def test_all_dark_and_monochrome_custom_archetype_segmentation(self) -> None:
+        from PIL import Image
+
+        # 1. All-dark sprite (all L* < 24.0) with dark outline (8, 6, 10) and dark body (48, 44, 56)
+        dark_arr = np.zeros((32, 32, 4), dtype=np.uint8)
+        dark_arr[6:26, 6:26] = (8, 6, 10, 255)  # very dark outline
+        dark_arr[8:24, 8:24] = (48, 44, 56, 255)  # dark steel body (L* ~ 18.5 < 24.0)
+        dark_arr[12:18, 12:18] = (54, 32, 38, 255)  # dark ruby detail (L* ~ 16.0 < 24.0)
+        dark_img = Image.fromarray(dark_arr, mode="RGBA")
+
+        regions, outline_mask = segment_color_regions(dark_img, num_regions=3, outline_l_threshold=24.0)
+        self.assertGreaterEqual(len(regions), 2)
+        # Adaptive dark fallback must still separate the darkest outline pixels!
+        self.assertTrue(np.any(outline_mask))
+        self.assertTrue(outline_mask[6, 6])
+        self.assertFalse(outline_mask[10, 10])
+
+        # 2. Monochrome 1-color sprite with K=5 requested clusters
+        mono_arr = np.zeros((16, 16, 4), dtype=np.uint8)
+        mono_arr[4:12, 4:12] = (180, 180, 190, 255)
+        mono_img = Image.fromarray(mono_arr, mode="RGBA")
+        mono_regions, _ = segment_color_regions(mono_img, num_regions=5)
+        self.assertEqual(len(mono_regions), 1)
+        preset = get_default_variant_presets()[0]
+        var = generate_variant(mono_img, mono_regions, np.zeros((16, 16), dtype=bool), preset)
+        self.assertEqual(var.size, (16, 16))
+
 
 if __name__ == "__main__":
     unittest.main()

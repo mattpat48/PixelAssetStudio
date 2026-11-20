@@ -212,9 +212,30 @@ class PatternForgeView(Gtk.Box):
         self.refresh_preview()
         return False
 
+    def _is_active_on_canvas(self) -> bool:
+        parent = self.get_parent()
+        if isinstance(parent, Gtk.Stack):
+            vis = parent.get_visible_child()
+            if vis is not None and vis is not self:
+                return False
+        return True
+
+    def _sync_spec_from_ui(self) -> None:
+        self.spec = TileSpec(
+            pattern_type=self.combo_pattern.get_active_id() or "waffle",
+            tile_size=int(self.spin_size.get_value()),
+            seed=int(self.spin_seed.get_value()),
+            primary_color=_gdk_to_rgb(self.btn_c1.get_rgba()),
+            secondary_color=_gdk_to_rgb(self.btn_c2.get_rgba()),
+            accent_color=_gdk_to_rgb(self.btn_c3.get_rgba()),
+            density=int(self.scale_density.get_value()),
+            snap_to_palette=self.chk_snap_pal.get_active(),
+        )
+
     def refresh_preview(self) -> None:
-        snap_pal = self.chk_snap_pal.get_active()
-        ts = int(self.spin_size.get_value())
+        self._sync_spec_from_ui()
+        snap_pal = self.spec.snap_to_palette
+        ts = self.spec.tile_size
 
         if self.external_texture is not None:
             self.current_image = make_image_seamless(
@@ -224,19 +245,14 @@ class PatternForgeView(Gtk.Box):
                 palette=self.palette if snap_pal else None,
             )
         else:
-            self.spec = TileSpec(
-                pattern_type=self.combo_pattern.get_active_id() or "waffle",
-                tile_size=ts,
-                seed=int(self.spin_seed.get_value()),
-                primary_color=_gdk_to_rgb(self.btn_c1.get_rgba()),
-                secondary_color=_gdk_to_rgb(self.btn_c2.get_rgba()),
-                accent_color=_gdk_to_rgb(self.btn_c3.get_rgba()),
-                density=int(self.scale_density.get_value()),
-                snap_to_palette=snap_pal,
-            )
             self.current_image = generate_seamless_tile(self.spec, palette=self.palette)
 
-        self.canvas.set_image(self.current_image, palette_limit=len(self.palette))
+        if self._is_active_on_canvas():
+            self.canvas.set_image(
+                self.current_image,
+                before_img=self.external_texture,
+                palette_limit=len(self.palette),
+            )
 
     def _on_import_texture(self, _btn: Gtk.Button) -> None:
         parent = self.get_toplevel()
@@ -303,6 +319,7 @@ class PatternForgeView(Gtk.Box):
         if dlg.run() == Gtk.ResponseType.OK:
             folder = dlg.get_filename()
             if folder:
+                self._sync_spec_from_ui()
                 count = int(self.spin_variants.get_value())
                 tiles = generate_tile_variants(self.spec, count=count, palette=self.palette)
                 out_dir = Path(folder)

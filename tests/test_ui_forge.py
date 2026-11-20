@@ -98,6 +98,12 @@ class TestUIForge(unittest.TestCase):
             np.asarray(stretched)[:t_in, :l_in],
         )
 
+        # Tiny 2x2 and 3x3 frames must stretch cleanly without clipping errors
+        for tiny_dim in (2, 3):
+            tiny_img = Image.new("RGBA", (tiny_dim, tiny_dim), (255, 100, 150, 255))
+            tiny_stretched = render_9slice_preview(tiny_img, slice9=(1, 1, 1, 1), target_w=24, target_h=16)
+            self.assertEqual(tiny_stretched.size, (24, 16))
+
     def test_recolor_ui_kit_preserves_alpha_and_maps_to_palette(self) -> None:
         spec = UIWidgetSpec(kind="button_single", width=80, height=32, style_preset="glossy_candy")
         orig = generate_ui_widget(spec)

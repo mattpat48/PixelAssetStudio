@@ -172,6 +172,18 @@ class TestQuantizerAndSnapper(unittest.TestCase):
         fallback_pal = extract_palette_from_image(empty_rgba, num_colors=8)
         self.assertGreaterEqual(len(fallback_pal), 2)
 
+        # Verify load_all_palettes orders icb_gelato_32 first as documented
+        self.assertEqual(list(self.palettes.keys())[0], "icb_gelato_32")
+
+        # Non-square prime dimensions (137x251) snapped to 64x64 across all sampler modes
+        rng = np.random.default_rng(99)
+        prime_arr = rng.integers(0, 256, size=(251, 137, 4), dtype=np.uint8)
+        prime_arr[..., 3] = 255
+        prime_img = Image.fromarray(prime_arr, mode="RGBA")
+        for m in ("mode", "center", "medoid"):
+            snapped_prime = snap_to_pixel_grid(prime_img, target_w=64, target_h=64, mode=m)
+            self.assertEqual(snapped_prime.size, (64, 64))
+
 
 if __name__ == "__main__":
     unittest.main()

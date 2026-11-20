@@ -175,6 +175,12 @@ class AICleanerView(Gtk.Box):
         self.scale_sat.connect("value-changed", self._on_param_changed)
         g1.attach(self.scale_sat, 1, 4, 1, 1)
 
+        g1.attach(Gtk.Label(label="Brightness:", xalign=0.0), 0, 5, 1, 1)
+        self.scale_brightness = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0.5, 2.0, 0.05)
+        self.scale_brightness.set_value(1.0)
+        self.scale_brightness.connect("value-changed", self._on_param_changed)
+        g1.attach(self.scale_brightness, 1, 5, 1, 1)
+
         box.pack_start(sec1, False, False, 0)
 
         # Section 2: Background Removal
@@ -348,6 +354,7 @@ class AICleanerView(Gtk.Box):
         self.combo_resize.set_active_id(recipe.resize_mode)
         self.scale_contrast.set_value(recipe.contrast)
         self.scale_sat.set_value(recipe.saturation)
+        self.scale_brightness.set_value(recipe.brightness)
         self.combo_bg.set_active_id(recipe.bg_mode)
         self.btn_bg_color.set_rgba(_rgb_to_gdk(recipe.bg_key_color))
         self.scale_tol.set_value(recipe.bg_tolerance)
@@ -389,29 +396,45 @@ class AICleanerView(Gtk.Box):
         self.refresh_preview()
         return False
 
+    def _is_active_on_canvas(self) -> bool:
+        parent = self.get_parent()
+        if isinstance(parent, Gtk.Stack):
+            vis = parent.get_visible_child()
+            if vis is not None and vis is not self:
+                return False
+        return True
+
     def _sync_recipe_from_ui(self) -> None:
         dither = self.combo_dither.get_active_id() or "nearest"
+        prev = self.recipe
         self.recipe = CleanerRecipe(
             target_w=int(self.spin_w.get_value()),
             target_h=int(self.spin_h.get_value()),
             resize_mode=(self.combo_resize.get_active_id() or "autocrop_fit"),  # type: ignore[arg-type]
+            padding=prev.padding,
             contrast=float(self.scale_contrast.get_value()),
             saturation=float(self.scale_sat.get_value()),
+            brightness=float(self.scale_brightness.get_value()),
             bg_mode=(self.combo_bg.get_active_id() or "corner_floodfill"),  # type: ignore[arg-type]
             bg_key_color=_gdk_to_rgb(self.btn_bg_color.get_rgba()),
             bg_tolerance=float(self.scale_tol.get_value()),
             bg_contiguous=self.chk_contiguous.get_active(),
             defringe_px=int(self.scale_defringe.get_value()),
+            alpha_cutoff=prev.alpha_cutoff,
             snap_enabled=self.chk_snap.get_active(),
+            snap_grid_w=prev.snap_grid_w,
+            snap_grid_h=prev.snap_grid_h,
             auto_detect_block_size=self.chk_autoblock.get_active(),
             sampler_mode=(self.combo_sampler.get_active_id() or "mode"),  # type: ignore[arg-type]
             palette_id=self.palette.id,
             quantize_enabled=(dither != "none"),
             dither_mode=dither,
+            dither_strength=prev.dither_strength,
             outline_thickness=int(self.scale_outline.get_value()),
             outline_color_mode=(self.combo_outline_mode.get_active_id() or "auto_dark"),  # type: ignore[arg-type]
             outline_fixed_hex=rgb_to_hex(_gdk_to_rgb(self.btn_outline_c.get_rgba())),
             drop_shadow=self.chk_shadow.get_active(),
+            shadow_offset=prev.shadow_offset,
             final_export_scale=int(self.combo_scale.get_active_id() or "1"),
         )
 
@@ -422,11 +445,12 @@ class AICleanerView(Gtk.Box):
             recipe=self.recipe,
             palette=self.palette,
         )
-        self.canvas.set_image(
-            self.cleaned_image,
-            before_img=self.source_image,
-            palette_limit=len(self.palette),
-        )
+        if self._is_active_on_canvas():
+            self.canvas.set_image(
+                self.cleaned_image,
+                before_img=self.source_image,
+                palette_limit=len(self.palette),
+            )
 
     def _on_import_source(self, _btn: Gtk.Button) -> None:
         parent = self.get_toplevel()

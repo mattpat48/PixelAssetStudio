@@ -251,10 +251,18 @@ class PixelCanvas(Gtk.Box):
                 staggered=self.tile_staggered,
             )
             self._before_surface = None
-        elif self.preview_mode == "slice9_test" and self.slice9 is not None:
+        elif self.preview_mode == "slice9_test":
+            fw = max(1, self._image.width // max(1, self.frame_count))
+            fh = max(1, self._image.height)
+            eff_slice9 = self.slice9 or (
+                max(1, fw // 4),
+                max(1, fh // 4),
+                max(1, fw // 4),
+                max(1, fh // 4),
+            )
             self._display_image = render_9slice_preview(
                 self._image,
-                slice9=self.slice9,
+                slice9=eff_slice9,
                 target_w=self.slice9_test_w,
                 target_h=self.slice9_test_h,
                 frame_count=self.frame_count,
@@ -441,8 +449,8 @@ class PixelCanvas(Gtk.Box):
                         self.on_color_picked(self._eyedrop_color, rgb_to_hex(self._eyedrop_color))
                     return True
 
-        # Pan with middle click, right click, or left click outside split handle
-        if event.button in (2, 3):
+        # Pan with middle click, right click, or left click outside opaque pixels / split handle
+        if event.button in (1, 2, 3):
             self._dragging_pan = True
             self._drag_start_x = event.x
             self._drag_start_y = event.y
@@ -520,7 +528,9 @@ class PixelCanvas(Gtk.Box):
     def _on_slice9_slider_changed(self, _scale: Gtk.Range) -> None:
         self.slice9_test_w = int(self.scale_s9_w.get_value())
         self.slice9_test_h = int(self.scale_s9_h.get_value())
-        if self.preview_mode == "slice9_test":
+        if self.preview_mode != "slice9_test":
+            self.set_preview_mode("slice9_test")
+        else:
             self._rebuild_surfaces()
             self.drawing_area.queue_draw()
 

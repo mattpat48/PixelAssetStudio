@@ -313,9 +313,15 @@ def segment_color_regions(
     outline_mask = opaque & (L_full <= outline_l_threshold)
     interior_mask = opaque & (~outline_mask)
     if not np.any(interior_mask):
-        # Fallback if entire sprite is very dark
-        interior_mask = opaque
-        outline_mask = np.zeros((h, w), dtype=bool)
+        # Fallback if entire sprite is very dark: separate darkest outline quartile if contrast exists
+        opaque_l = L_full[opaque]
+        if float(np.ptp(opaque_l)) >= 2.5:
+            adaptive_thresh = float(np.percentile(opaque_l, 25))
+            outline_mask = opaque & (L_full <= adaptive_thresh)
+            interior_mask = opaque & (~outline_mask)
+        if not np.any(interior_mask):
+            interior_mask = opaque
+            outline_mask = np.zeros((h, w), dtype=bool)
 
     ys, xs = np.where(interior_mask)
     pix_rgb = rgba[ys, xs, :3]
@@ -485,6 +491,9 @@ def export_variant_matrix(
     num_regions: int = 3,
     palette: Optional[Palette] = None,
     write_sidecar: bool = True,
+    outline_l_threshold: float = 24.0,
+    regions: Optional[Sequence[ColorRegion]] = None,
+    outline_mask: Optional[np.ndarray] = None,
 ) -> Tuple[List[Path], Path]:
     """
     Batch-generate and export all variant PNGs (`<archetype_name>_<variant_id>.png`)
@@ -495,7 +504,12 @@ def export_variant_matrix(
     out_path.mkdir(parents=True, exist_ok=True)
 
     active_presets = list(presets) if presets is not None else get_default_variant_presets()
-    regions, outline_mask = segment_color_regions(img, num_regions=num_regions)
+    if regions is None or outline_mask is None:
+        regions, outline_mask = segment_color_regions(
+            img,
+            num_regions=num_regions,
+            outline_l_threshold=outline_l_threshold,
+        )
 
     clean_stem = archetype_name.strip().lower().replace(" ", "_") or "gear"
     png_paths: List[Path] = []

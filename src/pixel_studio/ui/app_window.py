@@ -157,6 +157,9 @@ class PixelStudioWindow(Gtk.ApplicationWindow):
         status_box.pack_start(self.status_label, True, True, 4)
         root_vbox.pack_start(status_box, False, False, 0)
 
+        root_vbox.show_all()
+        self.stack.set_visible_child_name("ui_forge")
+
         # Trigger initial view render on UI Forge
         self.ui_forge_view.refresh_preview()
 
@@ -213,11 +216,21 @@ class PixelStudioWindow(Gtk.ApplicationWindow):
         if vis == "ai_cleaner":
             self.ai_cleaner_view.on_canvas_color_picked(rgb)
             self.set_status(f"Eyedropper picked {hex_str} -> applied as AI Cleaner Chroma Key color")
+        elif vis == "gear_forge":
+            self.gear_forge_view.on_canvas_color_picked(rgb)
+            reg_num = self.gear_forge_view.active_region_idx + 1
+            self.set_status(f"Eyedropper picked {hex_str} -> applied to Gear Forge Region {reg_num}")
         else:
             self.set_status(f"Eyedropper picked {hex_str} RGB{rgb}")
 
     def _on_palette_swatch_selected(self, rgb: Tuple[int, int, int], hex_str: str) -> None:
-        self.set_status(f"Selected palette swatch {hex_str} RGB{rgb} (copied HEX to clipboard)")
+        vis = self.stack.get_visible_child_name()
+        if vis == "gear_forge":
+            self.gear_forge_view.on_canvas_color_picked(rgb)
+            reg_num = self.gear_forge_view.active_region_idx + 1
+            self.set_status(f"Selected palette swatch {hex_str} -> assigned to Region {reg_num} (copied HEX)")
+        else:
+            self.set_status(f"Selected palette swatch {hex_str} RGB{rgb} (copied HEX to clipboard)")
 
     def _on_extract_palette(self, _btn: Gtk.Button) -> None:
         dlg = Gtk.FileChooserDialog(

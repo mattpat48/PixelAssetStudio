@@ -162,10 +162,13 @@ def generate_seamless_tile(
         in_diamond = manhattan < half
         on_rim = manhattan == half
         inner_core = manhattan <= max(1, half // 3)
+        alt_cell = (((xx // cell_step) + (yy // cell_step) + spec.seed) % 2) == 1
 
         canvas[in_diamond, :3] = c2
+        canvas[in_diamond & alt_cell, :3] = tint_color(c2, lightness_delta=-7.0)
         canvas[on_rim, :3] = c1_sh
-        canvas[inner_core, :3] = c3
+        canvas[inner_core & (~alt_cell), :3] = c3
+        canvas[inner_core & alt_cell, :3] = c1_hi
 
     elif kind == "pastel_tiles":
         rx = xx % cell_step
@@ -323,25 +326,29 @@ def generate_tile_variants(
 ) -> List[Image.Image]:
     """
     Generate `count` distinct, stylistically coherent seamless tile variants
-    by stepping the deterministic seed and subtle phase/detail variations.
+    by stepping the deterministic seed with an odd prime stride (37, coprime to 2/3/4)
+    and adding subtle interior micro-detail variations.
     """
     count = int(np.clip(count, 1, 32))
     variants: List[Image.Image] = []
     for i in range(count):
-        v_spec = replace(spec, seed=spec.seed + i * 97 + 13 * i)
+        v_spec = replace(spec, seed=spec.seed + i * 37)
         tile = generate_seamless_tile(v_spec, palette=palette)
         # Ensure each variant has distinct interior detail even for purely geometric patterns
         if i > 0 and spec.pattern_type in {"waffle", "diamond", "pastel_tiles", "cobble_brick"}:
             arr = np.asarray(tile, dtype=np.uint8).copy()
             h, w, _ = arr.shape
-            rng = np.random.default_rng(v_spec.seed)
+            rng = np.random.default_rng(v_spec.seed + i * 131)
             accent = _ensure_rgb(spec.accent_color)
+            sec = _ensure_rgb(spec.secondary_color)
             if palette is not None and spec.snap_to_palette:
                 accent = palette.nearest_color(accent)
-            for _ in range(i + 2):
+                sec = palette.nearest_color(sec)
+            for k in range(i + 2):
                 py = int(rng.integers(2, h - 2))
                 px = int(rng.integers(2, w - 2))
-                arr[py, px, :3] = accent
+                cur = (int(arr[py, px, 0]), int(arr[py, px, 1]), int(arr[py, px, 2]))
+                arr[py, px, :3] = sec if (cur == accent or k % 2 == 1) else accent
             _enforce_exact_seam_closure(arr)
             tile = Image.fromarray(arr, mode="RGBA")
         variants.append(tile)
