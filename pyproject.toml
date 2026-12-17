@@ -3,24 +3,22 @@ requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "pixel-studio"
-version = "1.0.0"
-description = "PixelAssetStudio — Standalone GTK 3 Pixel Art Asset Generator & AI Cleaner Suite"
+name = "pixel-ui"
+version = "0.1.0"
+description = "Lightweight native 64x64 RGBA pixel-art UI generative model (Rectified Flow)"
 readme = "README.md"
 requires-python = ">=3.10"
-license = {text = "MIT"}
-authors = [
-    {name = "PixelAssetStudio"}
-]
 dependencies = [
-    "Pillow>=9.0.0",
-    "numpy>=1.22.0",
-    "scipy>=1.8.0",
-    "scikit-learn>=1.0.0",
+    "torch>=2.0",
+    "numpy>=1.22",
+    "Pillow>=9.0",
 ]
 
 [project.scripts]
-pixel-studio = "pixel_studio.main:main"
+pixel-ui = "pixel_ui.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
 
 [tool.setuptools.packages.find]
 where = ["src"]

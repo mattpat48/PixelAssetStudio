@@ -1,42 +1,37 @@
-# PixelAssetStudio
+# PixelAssetStudio (`pixel-ui`)
 
-**PixelAssetStudio** is a standalone Python + GTK 3 desktop application for generating, cleaning, and batch-exporting crisp pixel art assets for 2D games (including *Ice Cream Battle* and generic 2D engines).
+A focused, pure-PyTorch **text-conditioned `64×64` RGBA pixel-art UI generative model** built with Rectified Flow matching. Designed for 4 GB VRAM GPUs (e.g. GTX 1650) with zero multi-gigabyte external model downloads and zero background rendering loops.
 
 ## Features
 
-1. **UI Forge (`modules/ui_forge.py`)**
-   - Procedural pixel-perfect UI widgets: Single buttons, 2-state (`normal`/`pressed`) button spritesheets, 9-slice panels, inventory slots, and HP/resource bar frames.
-   - Style presets: *Gelato Drip*, *Waffle Crust*, *Glossy Candy*, *Clean Flat Bevel*, *Metal Plate*.
-   - Automatic **9-slice** inset calculation and interactive 9-slice preview stretching.
-   - **UI Kit Recolorizer**: Remap existing UI spritesheets onto custom color ramps or project palettes while preserving shading and alpha.
-
-2. **Pattern Forge (`modules/pattern_forge.py`)**
-   - 100% seamless procedural tile generators (`compute_seam_error == 0.0`):
-     `waffle`, `checkerboard`, `diamond`, `pastel_tiles`, `ice_crystals`, `sprinkles`, `cobble_brick`, `starfield_sky`.
-   - External texture seamless converter (`make_image_seamless`) via circular 50% offset wrap, soft seam blending, grid snapping, and palette quantization.
-   - Multi-tile variant batch generation (`tile_01.png`, `tile_02.png`, ...) and animated 3×3 live preview.
-
-3. **AI & Image Cleaner (`modules/ai_cleaner.py`)**
-   - Non-destructive pipeline (`CleanerRecipe`) for converting high-res AI illustrations into true pixel art:
-     - Pre-fit & color grading (`contain_pad`, `cover_crop`, `autocrop_fit`)
-     - Background removal (Corner Floodfill in CIELAB space or Chroma Key eyedropper + defringing)
-     - Anti-mixell **Grid Snapper** (`mode` majority voting, `center`, or `medoid` CIELAB sampling + automatic pixel block size estimator)
-     - Shared Palette Quantization in perceptual CIELAB space (`none`, `nearest`, `bayer_4x4`, `floyd_steinberg`) + hard alpha binarization (`{0, 255}`)
-     - Pixel-art finishing: 1-2px outlines (`auto_dark` or fixed color), drop shadows, and integer scaling (`1x`, `2x`, `4x`)
-     - Folder batch processing & JSON recipe import/export.
-
-4. **Gear & Variant Forge (`modules/gear_forge.py`)**
-   - Built-in procedural equipment archetypes (*Scoop Spoon*, *Gelato Spatula*, *Cone Blade*, *Chef Apron*, *Chef Hat*, *Frost Ring*) or custom PNG imports.
-   - Automatic semantic segmentation into `K` (`2..5`) chromatic regions (excluding outlines) with editable region swatches.
-   - Batch generation of rarity/elemental variants (*Cold*, *Frozen*, *Licked*, *Bitten*, *Dripping*, *Fire*, *Gold*, etc.) with relative luminance preservation and pixel-aligned procedural overlays (`frost`, `drip`, `glow`, `metallic`) + `variants_manifest.json`.
+- **Strictly `64×64` RGBA UI Output**: Generates crisp `64×64` transparent-background UI widgets (`panel`, `button`, `slot`, `badge`, `bar`).
+- **Manual Stylistic Prompts**: Condition generation with natural style prompts such as `"wooden fantasy panel, gold trim, thick beveled border"`, `"pastel pink glossy button, cream border, rounded"`, or `"dark cyberpunk slot, neon cyan glow, chamfered"`.
+- **Built-in Dataset Bootstrapper + Custom PNG Loader**: Bootstrap 4,000 `64×64` UI training pairs out of the box and drop custom PNGs (with optional `<name>.txt` prompts) into `data/custom/` anytime.
+- **Minimal GTK 3 Desktop Window + CLI**: Static nearest-neighbor preview with zero idle CPU/GPU usage.
 
 ## Quick Start
 
 ```bash
+# Launch the minimal desktop GUI (uses checkpoints/ui64_flow.pt if present)
 ./run.sh
+
+# 1. Generate a 4,000-sample 64x64 RGBA UI bootstrap dataset
+./run.sh dataset --out data/ui64 --count 4000
+
+# 2. Train the native 64x64 Flow-Matching UNet
+./run.sh train --data data/ui64 --epochs 35 --batch-size 32 --out checkpoints/ui64_flow.pt
+
+# 3. Generate a 64x64 UI asset from the CLI
+./run.sh generate --prompt "pastel pink glossy button, cream border, rounded" --out button.png
 ```
 
-Or run the test suite:
+## Adding Your Own UI PNGs
+
+Place custom PNGs inside `data/custom/` (or any directory passed to `--custom-dir` / `--data`):
+- Add an optional `<stem>.txt` file next to `<stem>.png` containing its style prompt, or let the loader derive a prompt from the filename (e.g. `dark_gold_panel.png` -> `"dark gold panel"`).
+- Non-`64×64` PNGs are resized with nearest-neighbor resampling automatically.
+
+## Running Tests
 
 ```bash
 PYTHONPATH=src python3 -m unittest discover -s tests -v

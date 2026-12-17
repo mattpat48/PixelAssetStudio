@@ -1,0 +1,17 @@
+# Byte-compiled / caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Build / packaging
+build/
+dist/
+*.egg-info/
+
+# Generated datasets, trained weights, and sample outputs (root-anchored)
+/data/
+/checkpoints/*.pt
+/checkpoints/*.tmp
+/outputs/
+*.tmp
