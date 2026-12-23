@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from pixel_ui.data.dataset import PixelUIDataset, pil_to_rgba_uint8
+from pixel_ui.data.dataset import PixelUIDataset, augment_ui_prompt, pil_to_rgba_uint8
 from pixel_ui.data.synthetic_ui import (
     CATEGORIES,
     UIAssetSpec,
@@ -45,11 +45,18 @@ class TestDatasetAndTokenizer(unittest.TestCase):
                     self.assertEqual(img.mode, "RGBA")
                     arr = pil_to_rgba_uint8(img)
 
-                # Alpha must be strictly binary {0, 255} with both foreground and transparent margin
+                # Alpha must be strictly binary {0, 255} with both foreground and 1-2px transparent margin
                 unique_alphas = set(np.unique(arr[:, :, 3]).tolist())
                 self.assertEqual(unique_alphas, {0, 255})
                 # Transparent pixels must have clean zeroed RGB
                 self.assertTrue(np.all(arr[arr[:, :, 3] == 0, :3] == 0))
+                # Full optimized 64x64 texture coverage: bounding box spans >= 60x60 (1px margin in 1x, 2px in 2x)
+                ys, xs = np.where(arr[:, :, 3] == 255)
+                expected_margin = 2 if rec["pixel_scale"] == 2 else 1
+                self.assertEqual(int(xs.min()), expected_margin)
+                self.assertEqual(int(xs.max()), 63 - expected_margin)
+                self.assertEqual(int(ys.min()), expected_margin)
+                self.assertEqual(int(ys.max()), 63 - expected_margin)
 
             self.assertEqual(seen_categories, set(CATEGORIES))
 
@@ -252,6 +259,65 @@ class TestDatasetAndTokenizer(unittest.TestCase):
             pal_t = by_name["emerald_badge.png"]["image"]
             self.assertAlmostEqual(float(pal_t[3, 0, 0]), -1.0, places=4)
             self.assertAlmostEqual(float(pal_t[3, 32, 32]), 1.0, places=4)
+
+    def test_expanded_input_recognition_hex_phrases_composites_stems_and_typos(self) -> None:
+        tok = PromptTokenizer()
+        self.assertEqual(tok.vocab_size, 1536)
+        self.assertEqual(tok.max_len, 36)
+
+        # 1. Hex (#RRGGBB, #RGB), rgb(...), and percentage literals
+        self.assertEqual(
+            tok.canonicalize_tokens("#ffd700 shield badge, #c82e44 fill, #fff trim"),
+            ["gold", "shield", "badge", "crimson", "fill", "white", "trim"],
+        )
+        self.assertEqual(
+            tok.canonicalize_tokens("rgb(52, 216, 236) 95% xp bar, 50% mana gauge, 10% hp meter"),
+            ["cyan", "full", "gold", "fill", "bar", "half", "blue", "fill", "bar", "recessed", "crimson", "fill", "bar"],
+        )
+        # Malformed hex / extreme rgb values must not crash
+        malformed = tok.canonicalize_tokens("#xyz123 rgb(999, 0, 0) panel")
+        self.assertIn("crimson", malformed)
+        self.assertIn("panel", malformed)
+
+        # 2. Multi-word game UI widgets, compound color shades, and composite genres
+        self.assertEqual(
+            tok.canonicalize_tokens("rose gold coat of arms, forest green inventory slot"),
+            ["coral", "gold", "shield", "badge", "dark", "emerald", "recessed", "slot"],
+        )
+        self.assertEqual(
+            tok.canonicalize_tokens("baby pink pill button, window with header, stained glass"),
+            ["pastel", "pink", "pill", "rounded", "button", "panel", "header", "divider", "crystal", "ornate", "glowing"],
+        )
+        for genre, expected_tok in (
+            ("steampunk panel", "riveted"),
+            ("synthwave slot", "magenta"),
+            ("necromancer frame", "obsidian"),
+            ("glacial badge", "ice"),
+        ):
+            self.assertIn(expected_tok, tok.canonicalize_tokens(genre))
+
+        # 3. Morphological stems & British spellings
+        self.assertEqual(
+            tok.canonicalize_tokens("bevelled & jewelled candies, rubies"),
+            ["beveled", "ornate", "pastel", "crimson"],
+        )
+
+        # 4. Bounded 1-edit Damerau-Levenshtein typo recovery
+        self.assertEqual(
+            tok.canonicalize_tokens("cyberpnuk slot, emrald trim, parchemnt fill, medalion, lavendar buton, panle"),
+            ["cyberpunk", "slot", "emerald", "trim", "parchment", "fill", "medallion", "lavender", "button", "panel"],
+        )
+
+        # 5. Compositional prompt augmentation edge cases (empty, single-clause, multi-clause)
+        self.assertEqual(augment_ui_prompt(""), "")
+        self.assertTrue(augment_ui_prompt("panel").strip())
+        base = "wood fantasy panel, brown fill, gold trim, ornate corners"
+        seen_aug = {augment_ui_prompt(base) for _ in range(40)}
+        self.assertGreater(len(seen_aug), 2)
+        for variant in seen_aug:
+            ids, mask = tok.encode(variant)
+            self.assertEqual(len(ids), tok.max_len)
+            self.assertTrue(mask[0])
 
 
 if __name__ == "__main__":

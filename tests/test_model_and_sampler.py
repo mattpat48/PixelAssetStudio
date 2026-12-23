@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import tempfile
 import unittest
+from pathlib import Path
 
 import numpy as np
 import torch
 
 from pixel_ui.data.dataset import pil_to_rgba_uint8
-from pixel_ui.model.flow_sampler import ModelBundle, sample_ui64
+from pixel_ui.model.flow_sampler import ModelBundle, load_model_bundle, sample_ui64
 from pixel_ui.model.text_encoder import TinyPromptEncoder
 from pixel_ui.model.tokenizer import PromptTokenizer
 from pixel_ui.model.unet64 import ConditionalUNet64
@@ -22,7 +24,7 @@ class TestModelAndSampler(unittest.TestCase):
     ) -> ModelBundle:
         tok = PromptTokenizer()
         d_model = 192 if full_size else 64
-        base_ch = 48 if full_size else 16
+        base_ch = 56 if full_size else 16
         emb_dim = 256 if full_size else 64
 
         te = TinyPromptEncoder(
@@ -133,6 +135,120 @@ class TestModelAndSampler(unittest.TestCase):
             sample_ui64(bundle, prompt="panel", steps=0)
         with self.assertRaises(ValueError):
             sample_ui64(bundle, prompt="panel", solver="invalid_rk99")
+
+    def test_expanded_v2_default_architecture_gradients_relational_binding_and_v1_compat(self) -> None:
+        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        tok = PromptTokenizer()
+        te = TinyPromptEncoder(vocab_size=tok.vocab_size, max_len=tok.max_len).to(dev)
+        unet = ConditionalUNet64().to(dev)
+
+        total_params = sum(p.numel() for p in te.parameters()) + sum(p.numel() for p in unet.parameters())
+        self.assertGreater(total_params, 15_000_000)
+        self.assertLess(total_params, 22_000_000)
+
+        # 1. Relational modifier-target binding: swapped roles must NOT collapse to identical pooled vectors
+        ids_swap, mask_swap = tok.encode_batch(
+            ["crimson fill, gold trim", "gold fill, crimson trim"],
+            device=dev,
+        )
+        seq_swap, pool_swap = te(ids_swap, mask_swap)
+        self.assertFalse(bool(torch.allclose(pool_swap[0], pool_swap[1], atol=1e-5)))
+
+        # 2. Step-1 gradient flow across every upgraded v2 layer (phrase conv, GEGLU, 4-query pool,
+        #    8-ch coord grid, SE, dw5, 32x32 dec1 cross-attn, spatial FFNs, 4x4 global context)
+        x = torch.randn(2, 4, 64, 64, device=dev)
+        t = torch.tensor([0.2, 0.75], device=dev)
+        v_pred = unet(x, t, seq_swap, pool_swap, mask_swap)
+        self.assertEqual(tuple(v_pred.shape), (2, 4, 64, 64))
+        loss = (v_pred - torch.randn_like(v_pred)).pow(2).mean()
+        loss.backward()
+
+        for mod_name, module in (("text_encoder", te), ("unet", unet)):
+            for p_name, param in module.named_parameters():
+                if not param.requires_grad:
+                    continue
+                self.assertIsNotNone(param.grad, f"Missing grad on {mod_name}.{p_name}")
+                self.assertTrue(
+                    bool(torch.isfinite(param.grad).all()),
+                    f"Non-finite grad on {mod_name}.{p_name}",
+                )
+                # Note: dw5 is zero-initialized so dw5.weight gets non-zero grad on step 1!
+                if p_name != "token_emb.weight":
+                    self.assertGreater(
+                        float(param.grad.abs().sum().item()),
+                        0.0,
+                        f"All-zero dead grad on {mod_name}.{p_name}",
+                    )
+
+        # 3. Over-length sequence truncation & boundary error paths
+        over_ids = torch.ones((2, tok.max_len + 12), dtype=torch.long, device=dev)
+        seq_over, pool_over = te(over_ids)
+        self.assertEqual(tuple(seq_over.shape), (2, tok.max_len, te.d_model))
+        self.assertEqual(tuple(pool_over.shape), (2, te.d_model))
+
+        with self.assertRaises(ValueError):
+            te(torch.zeros((2, 0), dtype=torch.long, device=dev))
+        with self.assertRaises(ValueError):
+            unet(torch.zeros((1, 4, 32, 32), device=dev), torch.tensor([0.5], device=dev), seq_over[:1], pool_over[:1])
+        with self.assertRaises(ValueError):
+            ConditionalUNet64(coord_channels=5)
+
+        # 4. Backward compatibility: legacy v1 checkpoint dict (missing all v2 config keys) loads cleanly
+        v1_tok = PromptTokenizer(vocab_size=1024, max_len=24)
+        v1_te = TinyPromptEncoder(
+            vocab_size=1024,
+            max_len=24,
+            d_model=32,
+            n_heads=4,
+            n_layers=2,
+            use_rel_pos=False,
+            use_geglu=False,
+            use_lexical_skip=False,
+            num_pool_queries=0,
+        )
+        v1_unet = ConditionalUNet64(
+            base_channels=16,
+            cond_dim=32,
+            emb_dim=32,
+            n_heads=4,
+            blocks_per_stage=1,
+            coord_channels=4,
+            multiscale_context=False,
+            use_dec1_cross_attn=False,
+            use_spatial_ffn=False,
+            use_global_context=False,
+            res_down_up=False,
+        )
+        legacy_payload = {
+            "format": "pixel_ui_flow64_v1",
+            "tokenizer": v1_tok.to_dict(),
+            "text_encoder_config": {
+                "vocab_size": 1024,
+                "max_len": 24,
+                "d_model": 32,
+                "n_heads": 4,
+                "n_layers": 2,
+                "mlp_ratio": 4,
+            },
+            "unet_config": {
+                "in_channels": 4,
+                "out_channels": 4,
+                "base_channels": 16,
+                "channel_mults": [1, 2, 3, 4],
+                "cond_dim": 32,
+                "emb_dim": 32,
+                "n_heads": 4,
+            },
+            "text_encoder_state_dict": v1_te.state_dict(),
+            "unet_state_dict": v1_unet.state_dict(),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            v1_ckpt = Path(tmp) / "legacy_v1.pt"
+            torch.save(legacy_payload, v1_ckpt)
+            loaded_v1 = load_model_bundle(v1_ckpt, device="cpu")
+            out_imgs = sample_ui64(loaded_v1, prompt="red button", steps=2, seed=3)
+            self.assertEqual(out_imgs[0].size, (64, 64))
+            self.assertEqual(out_imgs[0].mode, "RGBA")
 
 
 if __name__ == "__main__":

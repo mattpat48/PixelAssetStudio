@@ -1,4 +1,4 @@
-"""Minimal featherweight GTK 3 window for 64x64 pixel-art UI generation.
+"""Minimal featherweight GTK 3 window for 64x64 multi-component pixel-art UI generation.
 
 Zero continuous timers, zero animation loops, zero live slider recomputations.
 GPU/CPU runs strictly on explicit user clicks ('Generate 64x64' or 'Quick Bootstrap & Train').
@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import List, Optional, Union
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import cairo
 import gi
@@ -22,26 +22,81 @@ gi.require_version("Gdk", "3.0")
 from gi.repository import Gdk, GLib, Gtk  # noqa: E402
 
 from pixel_ui.cli import default_project_path  # noqa: E402
-from pixel_ui.data.synthetic_ui import build_bootstrap_dataset  # noqa: E402
+from pixel_ui.components import (  # noqa: E402
+    BADGE_SHAPES,
+    COMPONENT_SAMPLE_PRESETS,
+    COMPONENT_SPECS,
+    COMPONENT_TYPES,
+    FILL_MODES,
+)
+from pixel_ui.data.component_ui import build_component_dataset  # noqa: E402
+from pixel_ui.model.component_sampler import (  # noqa: E402
+    ComponentRequest,
+    ComponentResult,
+    build_composite_preview,
+    generate_ui_component,
+    save_component_results,
+)
 from pixel_ui.model.flow_sampler import (  # noqa: E402
     ModelBundle,
     load_model_bundle,
     resolve_device,
-    sample_ui64,
 )
 from pixel_ui.model.trainer import TrainConfig, train_flow_model  # noqa: E402
 from pixel_ui.postprocess.pixel_polish import polish_pixel_ui  # noqa: E402
 
-SAMPLE_PROMPTS: List[str] = [
-    "wooden fantasy panel, gold trim, thick beveled border, ornate corners",
-    "pastel pink glossy button, cream border, rounded corners",
-    "dark cyberpunk slot, neon cyan border, glowing chamfered corners",
-    "gold royal shield badge, crimson fill, thick beveled border",
-    "crystal ice bar, cyan fill, white thin glossy border",
-    "minimal flat panel, charcoal fill, slate thin border, rounded corners",
-    "obsidian dark frame, violet trim, double glowing border, ornate corners",
-    "stone fantasy slot, emerald trim, thick riveted border, chunky pixel",
+# Keep index 0 & 1 aligned with classic presets (index 1 -> combo active 2 has "pastel")
+GUI_PRESETS: List[Tuple[str, str, str, str, str, str]] = [
+    (
+        "Frame (Full) — Wood Fantasy + Gold Trim",
+        "frame",
+        "full",
+        "shield",
+        "wood fantasy frame, gold trim, thick beveled border, ornate corners",
+        "warm brown wood planks",
+    ),
+    (
+        "Button — Pastel Pink Glossy (Unpressed / Pressed)",
+        "button",
+        "full",
+        "shield",
+        "pastel pink glossy button, cream border, rounded corners",
+        "",
+    ),
+] + [
+    p for p in COMPONENT_SAMPLE_PRESETS
+    if p[4] != "pastel pink glossy button, cream border, rounded corners"
 ]
+
+SAMPLE_PROMPTS: List[str] = [p[4] for p in GUI_PRESETS]
+
+_PART_DISPLAY_NAMES: Dict[str, str] = {
+    "button_unpressed": "Unpressed",
+    "button_pressed": "Pressed",
+    "frame_empty": "Empty (Hollow)",
+    "frame_full": "Full",
+    "frame_border": "Border Layer",
+    "frame_fill": "Fill Layer",
+    "bar_frame": "Bar Frame",
+    "bar_fill": "Bar Fill",
+    "slider_track": "Track",
+    "slider_fill": "Active Fill",
+    "slider_handle": "Handle",
+    "slot_default": "Default",
+    "slot_selected": "Selected",
+    "checkbox_off": "Off",
+    "checkbox_on": "On (Checked)",
+    "toggle_off": "Off (Left)",
+    "toggle_on": "On (Right)",
+    "tab_inactive": "Inactive",
+    "tab_active": "Active",
+    "badge_empty": "Empty (Bezel)",
+    "badge_full": "Full",
+    "badge_border": "Bezel Layer",
+    "badge_fill": "Fill Layer",
+    "asset": "Asset",
+    "__composite__": "Composite",
+}
 
 
 def pil_rgba_to_cairo_surface(image: Image.Image) -> cairo.ImageSurface:
@@ -83,12 +138,10 @@ def build_checkerboard_pattern(tile_px: int = 8) -> cairo.SurfacePattern:
     surf = cairo.ImageSurface(cairo.FORMAT_RGB24, size, size)
     ctx = cairo.Context(surf)
 
-    # Dark neutral tile A
     ctx.set_source_rgb(0.13, 0.14, 0.16)
     ctx.rectangle(0, 0, size, size)
     ctx.fill()
 
-    # Slightly lighter neutral tile B
     ctx.set_source_rgb(0.19, 0.20, 0.23)
     ctx.rectangle(tile_px, 0, tile_px, tile_px)
     ctx.rectangle(0, tile_px, tile_px, tile_px)
@@ -101,7 +154,7 @@ def build_checkerboard_pattern(tile_px: int = 8) -> cairo.SurfacePattern:
 
 
 class PixelUIWindow(Gtk.Window):
-    """Compact GTK 3 prompt-to-64x64 UI generator window."""
+    """Compact GTK 3 prompt-to-64x64 multi-component UI generator window."""
 
     def __init__(
         self,
@@ -109,10 +162,10 @@ class PixelUIWindow(Gtk.Window):
         data_dir: Optional[Union[str, Path]] = None,
         custom_dir: Optional[Union[str, Path]] = None,
     ) -> None:
-        super().__init__(title="PixelUI-64 Generator")
-        self.set_default_size(620, 560)
+        super().__init__(title="PixelUI-64 Component Studio")
+        self.set_default_size(740, 680)
         self.set_border_width(12)
-        self.set_resizable(False)
+        self.set_resizable(True)
 
         self.checkpoint_path = (
             Path(checkpoint_path)
@@ -131,13 +184,20 @@ class PixelUIWindow(Gtk.Window):
         )
 
         self.bundle: Optional[ModelBundle] = None
+        self.raw_results: List[ComponentResult] = []
+        self.results: List[ComponentResult] = []
         self.raw_candidates: List[Image.Image] = []
         self.candidates: List[Image.Image] = []
         self.candidate_surfaces: List[cairo.ImageSurface] = []
         self.active_index: int = 0
+        self.active_part_key: str = ""
+        self._active_part_order: List[str] = []
+        self._active_part_images: Dict[str, Image.Image] = {}
+        self._active_part_surfaces: Dict[str, cairo.ImageSurface] = {}
         self._busy: bool = False
         self._training: bool = False
         self._destroyed: bool = False
+        self._updating_preset: bool = False
         self._stop_event = threading.Event()
         self.active_timer_ids: List[int] = []  # Kept strictly empty: zero background timers
 
@@ -147,6 +207,7 @@ class PixelUIWindow(Gtk.Window):
         self._build_widgets()
         self.connect("destroy", self._on_destroy)
 
+        self._sync_component_controls()
         self._try_load_checkpoint()
 
     def _device_summary(self) -> str:
@@ -157,7 +218,7 @@ class PixelUIWindow(Gtk.Window):
         return "CPU"
 
     def _build_widgets(self) -> None:
-        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=9)
         self.add(root)
 
         # 1. Model status bar + Quick Bootstrap & Train button
@@ -165,11 +226,12 @@ class PixelUIWindow(Gtk.Window):
         self.model_status_label = Gtk.Label(label="Checking checkpoint...")
         self.model_status_label.set_xalign(0.0)
         self.model_status_label.set_hexpand(True)
+        self.model_status_label.set_max_width_chars(46)
         self.model_status_label.set_ellipsize(3)  # PANGO_ELLIPSIZE_END
 
         self.train_button = Gtk.Button(label="Quick Bootstrap & Train")
         self.train_button.set_tooltip_text(
-            "Build 64x64 UI dataset (if missing) + train checkpoint in background"
+            "Build 64x64 multi-component UI dataset (if missing) + train checkpoint in background"
         )
         self.train_button.connect("clicked", self._on_quick_train_clicked)
 
@@ -185,31 +247,93 @@ class PixelUIWindow(Gtk.Window):
 
         root.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 0)
 
-        # 2. Stylistic prompt entry + preset dropdown
+        # 2. Component selector + dedicated contextual options sub-row (prevents width jumps)
+        comp_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        comp_row.pack_start(Gtk.Label(label="Component:"), False, False, 0)
+
+        self.component_combo = Gtk.ComboBoxText()
+        for c_key in COMPONENT_TYPES:
+            self.component_combo.append(c_key, COMPONENT_SPECS[c_key].display_name)
+        self.component_combo.set_active_id("button")
+        self.component_combo.connect("changed", self._on_component_changed)
+        comp_row.pack_start(self.component_combo, True, True, 0)
+        root.pack_start(comp_row, False, False, 0)
+
+        self.comp_opts_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.comp_opts_row.set_no_show_all(True)
+
+        self.mode_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        self.mode_box.set_no_show_all(True)
+        self.mode_box.pack_start(Gtk.Label(label="Mode:"), False, False, 0)
+        self.mode_combo = Gtk.ComboBoxText()
+        for m in FILL_MODES:
+            self.mode_combo.append(m, m.capitalize())
+        self.mode_combo.set_active_id("full")
+        self.mode_combo.connect("changed", self._on_mode_changed)
+        self.mode_box.pack_start(self.mode_combo, False, False, 0)
+        self.comp_opts_row.pack_start(self.mode_box, False, False, 0)
+
+        self.shape_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        self.shape_box.set_no_show_all(True)
+        self.shape_box.pack_start(Gtk.Label(label="Shape:"), False, False, 0)
+        self.shape_combo = Gtk.ComboBoxText()
+        for s in BADGE_SHAPES:
+            self.shape_combo.append(s, s.capitalize())
+        self.shape_combo.set_active_id("shield")
+        self.shape_box.pack_start(self.shape_combo, False, False, 0)
+        self.comp_opts_row.pack_start(self.shape_box, False, False, 0)
+
+        self.export_layers_check = Gtk.CheckButton(label="Separate Layers")
+        self.export_layers_check.set_no_show_all(True)
+        self.export_layers_check.set_active(False)
+        self.comp_opts_row.pack_start(self.export_layers_check, False, False, 0)
+
+        self.include_slider_fill_check = Gtk.CheckButton(label="Include Active Fill Layer")
+        self.include_slider_fill_check.set_no_show_all(True)
+        self.include_slider_fill_check.set_active(True)
+        self.comp_opts_row.pack_start(self.include_slider_fill_check, False, False, 0)
+
+        root.pack_start(self.comp_opts_row, False, False, 0)
+
+        # 3. Primary stylistic prompt + Preset dropdown
         prompt_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        prompt_lbl = Gtk.Label(label="Style Prompt:")
-        prompt_lbl.set_xalign(0.0)
+        self.primary_label = Gtk.Label(label="Primary Style Prompt:")
+        self.primary_label.set_xalign(0.0)
 
         self.preset_combo = Gtk.ComboBoxText()
-        self.preset_combo.append_text("Sample Prompts...")
-        for sp in SAMPLE_PROMPTS:
-            self.preset_combo.append_text(sp)
+        self.preset_combo.append_text("Sample Presets...")
+        for label, *_ in GUI_PRESETS:
+            self.preset_combo.append_text(label)
         self.preset_combo.set_active(0)
         self.preset_combo.connect("changed", self._on_preset_changed)
 
-        prompt_header.pack_start(prompt_lbl, False, False, 0)
+        prompt_header.pack_start(self.primary_label, False, False, 0)
         prompt_header.pack_end(self.preset_combo, False, False, 0)
         root.pack_start(prompt_header, False, False, 0)
 
         self.prompt_entry = Gtk.Entry()
         self.prompt_entry.set_placeholder_text(
-            "e.g. wooden fantasy panel, gold trim, thick beveled border"
+            "e.g. pastel pink glossy button, cream border, rounded corners"
         )
-        self.prompt_entry.set_text(SAMPLE_PROMPTS[0])
+        self.prompt_entry.set_text(COMPONENT_SPECS["button"].default_primary_prompt)
         self.prompt_entry.connect("activate", self._on_generate_clicked)
         root.pack_start(self.prompt_entry, False, False, 0)
 
-        # 3. Compact options row (SpinButtons & ComboBox only — zero continuous sliders)
+        # 4. Contextual Secondary Prompt (Fill / Accent)
+        self.secondary_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.secondary_box.set_no_show_all(True)
+        self.secondary_label = Gtk.Label(label="Secondary Fill / Accent Prompt:")
+        self.secondary_label.set_xalign(0.0)
+        self.secondary_entry = Gtk.Entry()
+        self.secondary_entry.set_placeholder_text(
+            "e.g. dark obsidian stone, glowing crimson liquid, bright emerald"
+        )
+        self.secondary_entry.connect("activate", self._on_generate_clicked)
+        self.secondary_box.pack_start(self.secondary_label, False, False, 0)
+        self.secondary_box.pack_start(self.secondary_entry, False, False, 0)
+        root.pack_start(self.secondary_box, False, False, 0)
+
+        # 5. Compact generation options row (SpinButtons & ComboBox only — zero continuous sliders)
         opts_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
 
         opts_row.pack_start(Gtk.Label(label="Variants:"), False, False, 0)
@@ -252,16 +376,25 @@ class PixelUIWindow(Gtk.Window):
         checks_row.pack_start(self.symmetry_check, False, False, 0)
         root.pack_start(checks_row, False, False, 0)
 
-        # 4. Static Nearest-Neighbor Preview (4x magnified 256x256 + 1x actual 64x64 + variant selector)
+        # 6. Static Nearest-Neighbor Preview + Part/State Selector + Variant Selector
         preview_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
         preview_row.set_halign(Gtk.Align.CENTER)
 
+        main_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         main_frame = Gtk.Frame(label=" 4x Nearest Preview (64x64) ")
         self.preview_area_4x = Gtk.DrawingArea()
         self.preview_area_4x.set_size_request(256, 256)
         self.preview_area_4x.connect("draw", self._on_draw_4x)
         main_frame.add(self.preview_area_4x)
-        preview_row.pack_start(main_frame, False, False, 0)
+        main_col.pack_start(main_frame, False, False, 0)
+
+        # Dynamic Parts / States switcher bar
+        self.parts_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        self.parts_box.set_halign(Gtk.Align.CENTER)
+        self.part_buttons: Dict[str, Gtk.Button] = {}
+        main_col.pack_start(self.parts_box, False, False, 0)
+
+        preview_row.pack_start(main_col, False, False, 0)
 
         side_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
 
@@ -294,32 +427,106 @@ class PixelUIWindow(Gtk.Window):
 
         self.info_label = Gtk.Label(label="Ready (64x64 RGBA)")
         self.info_label.set_xalign(0.0)
+        self.info_label.set_line_wrap(True)
+        self.info_label.set_max_width_chars(24)
         side_col.pack_start(self.info_label, False, False, 0)
 
         preview_row.pack_start(side_col, False, False, 0)
         root.pack_start(preview_row, True, True, 0)
 
-        # 5. Action buttons
+        # 7. Action buttons
         action_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         self.generate_button = Gtk.Button(label="Generate 64x64")
         self.generate_button.set_size_request(180, 38)
         self.generate_button.connect("clicked", self._on_generate_clicked)
 
         self.save_button = Gtk.Button(label="Save 64x64 PNG...")
-        self.save_button.set_size_request(160, 38)
+        self.save_button.set_size_request(150, 38)
         self.save_button.set_sensitive(False)
         self.save_button.connect("clicked", self._on_save_clicked)
 
+        self.save_set_button = Gtk.Button(label="Save All Parts...")
+        self.save_set_button.set_size_request(140, 38)
+        self.save_set_button.set_sensitive(False)
+        self.save_set_button.connect("clicked", self._on_save_set_clicked)
+
         action_row.pack_start(self.generate_button, True, True, 0)
         action_row.pack_start(self.save_button, False, False, 0)
+        action_row.pack_start(self.save_set_button, False, False, 0)
         root.pack_start(action_row, False, False, 0)
+
+    def get_selected_component(self) -> str:
+        return self.component_combo.get_active_id() or "button"
+
+    def _show_container(self, box: Gtk.Box) -> None:
+        for child in box.get_children():
+            child.show_all()
+        box.show()
+
+    def _sync_component_controls(self) -> None:
+        comp_key = self.get_selected_component()
+        spec = COMPONENT_SPECS[comp_key]
+        mode_val = self.mode_combo.get_active_id() or "full"
+        any_opt_visible = False
+
+        if spec.supports_mode:
+            self._show_container(self.mode_box)
+            any_opt_visible = True
+        else:
+            self.mode_box.hide()
+
+        if spec.supports_shape:
+            self._show_container(self.shape_box)
+            any_opt_visible = True
+        else:
+            self.shape_box.hide()
+
+        if spec.supports_mode and mode_val == "full":
+            self.export_layers_check.show()
+            any_opt_visible = True
+        else:
+            self.export_layers_check.hide()
+
+        if comp_key == "slider":
+            self.include_slider_fill_check.show()
+            any_opt_visible = True
+        else:
+            self.include_slider_fill_check.hide()
+
+        if any_opt_visible:
+            self.comp_opts_row.show()
+        else:
+            self.comp_opts_row.hide()
+
+        show_secondary = spec.supports_secondary_prompt and (
+            (not spec.supports_mode) or mode_val == "full"
+        )
+        if show_secondary:
+            self.secondary_label.set_text(spec.secondary_label)
+            self.secondary_entry.set_placeholder_text(spec.secondary_placeholder)
+            self._show_container(self.secondary_box)
+        else:
+            self.secondary_box.hide()
+
+    def _on_component_changed(self, _combo: Gtk.ComboBoxText) -> None:
+        self._sync_component_controls()
+        if not self._updating_preset:
+            comp_key = self.get_selected_component()
+            spec = COMPONENT_SPECS[comp_key]
+            if spec.default_primary_prompt:
+                self.prompt_entry.set_text(spec.default_primary_prompt)
+            self.secondary_entry.set_text(spec.default_secondary_prompt)
+
+    def _on_mode_changed(self, _combo: Gtk.ComboBoxText) -> None:
+        self._sync_component_controls()
 
     def _try_load_checkpoint(self) -> None:
         if self.checkpoint_path.is_file():
             try:
                 self.bundle = load_model_bundle(self.checkpoint_path)
+                v_tag = "v3" if self.bundle.unet.use_ref_cond else "legacy"
                 self.model_status_label.set_text(
-                    f"Loaded: {self.checkpoint_path} ({self._device_summary()})"
+                    f"Loaded: {self.checkpoint_path} [{v_tag}] ({self._device_summary()})"
                 )
                 self.generate_button.set_sensitive(True)
                 return
@@ -350,39 +557,120 @@ class PixelUIWindow(Gtk.Window):
         else:
             self.train_button.set_label("Quick Bootstrap & Train")
             self.train_button.set_sensitive(not busy)
-        self.save_button.set_sensitive((not busy) and bool(self.candidates))
+        has_output = bool(self.results) or bool(self.candidates)
+        self.save_button.set_sensitive((not busy) and has_output)
+        has_multi = bool(self.results) and len(self.results[self.active_index].parts) > 1
+        self.save_set_button.set_sensitive((not busy) and has_multi)
         if status_msg is not None:
             self.info_label.set_text(status_msg)
 
     def _on_preset_changed(self, combo: Gtk.ComboBoxText) -> None:
         idx = combo.get_active()
-        if idx is not None and idx > 0:
-            text = combo.get_active_text()
-            if text:
-                self.prompt_entry.set_text(text)
+        if idx is not None and 1 <= idx <= len(GUI_PRESETS):
+            _, comp_key, mode_val, shape_val, p_prompt, s_prompt = GUI_PRESETS[idx - 1]
+            self._updating_preset = True
+            try:
+                self.component_combo.set_active_id(comp_key)
+                self.mode_combo.set_active_id(mode_val)
+                self.shape_combo.set_active_id(shape_val)
+                self._sync_component_controls()
+                self.prompt_entry.set_text(p_prompt)
+                self.secondary_entry.set_text(s_prompt)
+            finally:
+                self._updating_preset = False
 
-    def _apply_current_polish_mode(self) -> None:
-        """Switch between raw and polished cached candidates instantaneously (no GPU re-run)."""
-        if not self.raw_candidates:
-            return
-        use_polish = self.polish_check.get_active()
+    def _rebuild_active_surfaces(self) -> None:
+        """Rebuild Cairo surfaces & part switcher buttons for the active candidate."""
+        for child in list(self.parts_box.get_children()):
+            self.parts_box.remove(child)
+        self.part_buttons.clear()
+        self._active_part_order = []
+        self._active_part_images = {}
+        self._active_part_surfaces = {}
+
+        if 0 <= self.active_index < len(self.results):
+            res = self.results[self.active_index]
+            for part_key, img in res.parts.items():
+                self._active_part_order.append(part_key)
+                self._active_part_images[part_key] = img
+                self._active_part_surfaces[part_key] = pil_rgba_to_cairo_surface(img)
+            if res.composite_preview is not None:
+                self._active_part_order.append("__composite__")
+                self._active_part_images["__composite__"] = res.composite_preview
+                self._active_part_surfaces["__composite__"] = pil_rgba_to_cairo_surface(
+                    res.composite_preview
+                )
+
+            if self.active_part_key not in self._active_part_images and self._active_part_order:
+                self.active_part_key = self._active_part_order[0]
+
+            if len(self._active_part_order) > 1:
+                for p_key in self._active_part_order:
+                    lbl = _PART_DISPLAY_NAMES.get(p_key, p_key)
+                    btn = Gtk.Button(label=lbl)
+                    btn.connect("clicked", self._on_part_selected, p_key)
+                    self.parts_box.pack_start(btn, False, False, 0)
+                    self.part_buttons[p_key] = btn
+                self.parts_box.show_all()
+
+        # Keep legacy candidate lists synchronized
         self.candidates = [
-            polish_pixel_ui(img) if use_polish else img.copy()
-            for img in self.raw_candidates
+            next(iter(r.parts.values())) for r in self.results if r.parts
         ]
-        self.candidate_surfaces = [pil_rgba_to_cairo_surface(img) for img in self.candidates]
+        self.candidate_surfaces = [pil_rgba_to_cairo_surface(im) for im in self.candidates]
         self.preview_area_4x.queue_draw()
         self.preview_area_1x.queue_draw()
+
+    def _apply_current_polish_mode(self) -> None:
+        """Switch between raw and polished cached results instantaneously (no GPU re-run)."""
+        if not self.raw_results:
+            return
+        use_polish = self.polish_check.get_active()
+        rebuilt: List[ComponentResult] = []
+        for raw_res in self.raw_results:
+            src_map = raw_res.raw_parts if raw_res.raw_parts else raw_res.parts
+            if use_polish:
+                new_parts = {
+                    k: (raw_res.parts[k].copy() if k in raw_res.parts else polish_pixel_ui(v))
+                    for k, v in src_map.items()
+                }
+            else:
+                new_parts = {k: v.copy() for k, v in src_map.items()}
+            comp_prev = build_composite_preview(raw_res.component, new_parts)
+            rebuilt.append(
+                ComponentResult(
+                    component=raw_res.component,
+                    parts=new_parts,
+                    raw_parts=raw_res.raw_parts,
+                    composite_preview=comp_prev,
+                )
+            )
+        self.results = rebuilt
+        self._rebuild_active_surfaces()
 
     def _on_polish_toggled(self, _btn: Gtk.CheckButton) -> None:
         self._apply_current_polish_mode()
 
-    def _on_variant_selected(self, _btn: Gtk.Button, index: int) -> None:
-        if 0 <= index < len(self.candidates):
-            self.active_index = index
-            self.info_label.set_text(f"Selected candidate #{index + 1} (64x64 RGBA)")
+    def _on_part_selected(self, _btn: Gtk.Button, part_key: str) -> None:
+        if part_key in self._active_part_images:
+            self.active_part_key = part_key
+            lbl = _PART_DISPLAY_NAMES.get(part_key, part_key)
+            self.info_label.set_text(f"Viewing: {lbl} (64x64 RGBA)")
             self.preview_area_4x.queue_draw()
             self.preview_area_1x.queue_draw()
+
+    def _on_variant_selected(self, _btn: Gtk.Button, index: int) -> None:
+        if 0 <= index < len(self.results):
+            self.active_index = index
+            self._rebuild_active_surfaces()
+            self.info_label.set_text(f"Selected candidate #{index + 1} (64x64 RGBA)")
+
+    def _get_active_surface(self) -> Optional[cairo.ImageSurface]:
+        if self.active_part_key in self._active_part_surfaces:
+            return self._active_part_surfaces[self.active_part_key]
+        if 0 <= self.active_index < len(self.candidate_surfaces):
+            return self.candidate_surfaces[self.active_index]
+        return None
 
     def _draw_surface_nearest(
         self,
@@ -396,8 +684,8 @@ class PixelUIWindow(Gtk.Window):
         cr.rectangle(0, 0, width, height)
         cr.fill()
 
-        if 0 <= self.active_index < len(self.candidate_surfaces):
-            surf = self.candidate_surfaces[self.active_index]
+        surf = self._get_active_surface()
+        if surf is not None:
             cr.save()
             cr.scale(scale, scale)
             cr.set_source_surface(surf, 0, 0)
@@ -416,8 +704,15 @@ class PixelUIWindow(Gtk.Window):
         return self._draw_surface_nearest(cr, alloc.width, alloc.height, self._checker_1x, 1.0)
 
     def get_active_image(self) -> Optional[Image.Image]:
+        if self.active_part_key in self._active_part_images:
+            return self._active_part_images[self.active_part_key]
         if 0 <= self.active_index < len(self.candidates):
             return self.candidates[self.active_index]
+        return None
+
+    def get_active_result(self) -> Optional[ComponentResult]:
+        if 0 <= self.active_index < len(self.results):
+            return self.results[self.active_index]
         return None
 
     def save_active_png(self, output_path: Union[str, Path]) -> Path:
@@ -432,11 +727,25 @@ class PixelUIWindow(Gtk.Window):
         img.save(out, format="PNG")
         return out
 
+    def save_active_component_set(self, output_dir: Union[str, Path]) -> List[Path]:
+        res = self.get_active_result()
+        if res is None:
+            raise RuntimeError("No generated component set available to save")
+        return save_component_results([res], Path(output_dir))
+
     def _on_generate_clicked(self, _widget: Gtk.Widget) -> None:
         if self._busy or self.bundle is None:
             return
 
-        prompt = self.prompt_entry.get_text().strip()
+        req = ComponentRequest(
+            component=self.get_selected_component(),
+            primary_prompt=self.prompt_entry.get_text().strip(),
+            secondary_prompt=self.secondary_entry.get_text().strip(),
+            mode=self.mode_combo.get_active_id() or "full",
+            shape=self.shape_combo.get_active_id() or "shield",
+            export_layers=bool(self.export_layers_check.get_active()),
+            include_slider_fill=bool(self.include_slider_fill_check.get_active()),
+        )
         num_variants = int(self.variants_combo.get_active_text() or "1")
         guidance = float(self.guidance_spin.get_value())
         steps = int(self.steps_spin.get_value())
@@ -444,24 +753,24 @@ class PixelUIWindow(Gtk.Window):
         seed: Optional[int] = seed_val if seed_val >= 0 else None
         symmetry = bool(self.symmetry_check.get_active())
 
-        self._set_busy(True, "Generating 64x64...")
+        self._set_busy(True, f"Generating {req.component}...")
         bundle_ref = self.bundle
 
         def worker() -> None:
             t0 = time.time()
             try:
-                imgs = sample_ui64(
+                comp_results = generate_ui_component(
                     checkpoint_or_bundle=bundle_ref,
-                    prompt=prompt,
-                    num_images=num_variants,
+                    request=req,
+                    num_variants=num_variants,
                     steps=steps,
                     guidance_scale=guidance,
                     seed=seed,
                     enforce_h_symmetry=symmetry,
-                    polish=False,
+                    polish=True,
                 )
                 dt = time.time() - t0
-                GLib.idle_add(self._on_generation_complete, imgs, dt, None)
+                GLib.idle_add(self._on_generation_complete, comp_results, dt, None)
             except Exception as exc:
                 GLib.idle_add(self._on_generation_complete, [], 0.0, str(exc))
 
@@ -469,7 +778,7 @@ class PixelUIWindow(Gtk.Window):
 
     def _on_generation_complete(
         self,
-        raw_imgs: List[Image.Image],
+        raw_items: Sequence[Union[Image.Image, ComponentResult]],
         elapsed_sec: float,
         error_msg: Optional[str],
     ) -> bool:
@@ -479,16 +788,39 @@ class PixelUIWindow(Gtk.Window):
             self._set_busy(False, f"Error: {error_msg}")
             return False  # Run once only
 
-        self.raw_candidates = raw_imgs
+        normalized: List[ComponentResult] = []
+        raw_imgs_compat: List[Image.Image] = []
+        for item in raw_items:
+            if isinstance(item, ComponentResult):
+                normalized.append(item)
+                if item.raw_parts:
+                    raw_imgs_compat.append(next(iter(item.raw_parts.values())))
+                elif item.parts:
+                    raw_imgs_compat.append(next(iter(item.parts.values())))
+            else:
+                normalized.append(
+                    ComponentResult(
+                        component="single",
+                        parts={"asset": polish_pixel_ui(item)},
+                        raw_parts={"asset": item},
+                    )
+                )
+                raw_imgs_compat.append(item)
+
+        self.raw_results = normalized
+        self.raw_candidates = raw_imgs_compat
         self.active_index = 0
+        self.active_part_key = ""
         self._apply_current_polish_mode()
 
         for idx, btn in enumerate(self.variant_buttons):
-            btn.set_sensitive(idx < len(self.candidates))
+            btn.set_sensitive(idx < len(self.results))
 
+        part_count = len(self.results[0].parts) if self.results else 0
+        comp_lbl = self.results[0].component if self.results else "ui"
         self._set_busy(
             False,
-            f"64x64 RGBA ({len(self.candidates)}x) in {elapsed_sec:.2f}s",
+            f"{comp_lbl}: {part_count} part(s) x{len(self.results)} in {elapsed_sec:.2f}s",
         )
         return False  # Crucial: return False so GLib never repeats idle callback
 
@@ -510,28 +842,35 @@ class PixelUIWindow(Gtk.Window):
             return
 
         self._stop_event.clear()
-        fine_tune = self.checkpoint_path.is_file() and self._has_custom_pngs()
-        mode_msg = "Fine-tuning on custom PNGs..." if fine_tune else "Bootstrapping & training..."
+        existing_is_v3 = bool(self.bundle is not None and self.bundle.unet.use_ref_cond)
+        fine_tune = self.checkpoint_path.is_file() and existing_is_v3 and self._has_custom_pngs()
+        upgrade_v2 = self.checkpoint_path.is_file() and (self.bundle is not None) and (not existing_is_v3)
+        mode_msg = (
+            "Fine-tuning on custom PNGs..."
+            if fine_tune
+            else ("Upgrading checkpoint to v3..." if upgrade_v2 else "Bootstrapping & training...")
+        )
 
         self._set_busy(True, mode_msg, training=True)
         self.progress_bar.set_fraction(0.0)
-        self.progress_bar.set_text("Preparing 64x64 UI dataset...")
+        self.progress_bar.set_text("Preparing 64x64 multi-component UI dataset...")
         self.progress_bar.show()
 
         def worker() -> None:
             try:
                 meta_file = self.data_dir / "metadata.jsonl"
                 if not meta_file.is_file():
-                    build_bootstrap_dataset(out_dir=self.data_dir, num_samples=4000, seed=42)
+                    build_component_dataset(out_dir=self.data_dir, num_samples=6000, seed=42)
 
                 cfg = TrainConfig(
                     data_dir=self.data_dir,
                     custom_dir=self.custom_dir if self.custom_dir.is_dir() else None,
                     out_path=self.checkpoint_path,
                     resume_from=self.checkpoint_path if fine_tune else None,
-                    epochs=12 if fine_tune else 35,
-                    batch_size=32,
-                    lr=1.5e-4 if fine_tune else 4e-4,
+                    upgrade_from=self.checkpoint_path if upgrade_v2 else None,
+                    epochs=12 if (fine_tune or upgrade_v2) else 28,
+                    batch_size=24,
+                    lr=2.0e-4 if (fine_tune or upgrade_v2) else 3.5e-4,
                 )
 
                 def on_epoch(epoch: int, total: int, loss: float) -> None:
@@ -576,6 +915,11 @@ class PixelUIWindow(Gtk.Window):
         if self.get_active_image() is None:
             return
 
+        default_name = (
+            f"{self.active_part_key}.png"
+            if self.active_part_key and not self.active_part_key.startswith("__")
+            else "ui_asset_64x64.png"
+        )
         dialog = Gtk.FileChooserDialog(
             title="Save 64x64 RGBA PNG",
             parent=self,
@@ -588,7 +932,7 @@ class PixelUIWindow(Gtk.Window):
             Gtk.ResponseType.OK,
         )
         dialog.set_do_overwrite_confirmation(True)
-        dialog.set_current_name("ui_asset_64x64.png")
+        dialog.set_current_name(default_name)
 
         png_filter = Gtk.FileFilter()
         png_filter.set_name("PNG Images (*.png)")
@@ -603,6 +947,33 @@ class PixelUIWindow(Gtk.Window):
             try:
                 saved = self.save_active_png(selected_file)
                 self.info_label.set_text(f"Saved: {saved.name}")
+            except OSError as exc:
+                self.info_label.set_text(f"Save error: {exc}")
+
+    def _on_save_set_clicked(self, _widget: Gtk.Widget) -> None:
+        if self.get_active_result() is None:
+            return
+
+        dialog = Gtk.FileChooserDialog(
+            title="Select Folder for Component PNG Set",
+            parent=self,
+            action=Gtk.FileChooserAction.SELECT_FOLDER,
+        )
+        dialog.add_buttons(
+            Gtk.STOCK_CANCEL,
+            Gtk.ResponseType.CANCEL,
+            Gtk.STOCK_SAVE,
+            Gtk.ResponseType.OK,
+        )
+
+        response = dialog.run()
+        selected_dir = dialog.get_filename()
+        dialog.destroy()
+
+        if response == Gtk.ResponseType.OK and selected_dir:
+            try:
+                saved = self.save_active_component_set(selected_dir)
+                self.info_label.set_text(f"Saved {len(saved)} parts to {Path(selected_dir).name}/")
             except OSError as exc:
                 self.info_label.set_text(f"Save error: {exc}")
 
@@ -632,5 +1003,6 @@ def run_gui(
     )
     win.connect("destroy", Gtk.main_quit)
     win.show_all()
+    win._sync_component_controls()
     Gtk.main()
     return 0

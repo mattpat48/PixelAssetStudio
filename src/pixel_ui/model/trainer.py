@@ -17,7 +17,11 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, WeightedRandomSampler
 
 from pixel_ui.data.dataset import PixelUIDataset
-from pixel_ui.model.flow_sampler import resolve_device
+from pixel_ui.model.flow_sampler import (
+    normalize_text_encoder_config,
+    normalize_unet_config,
+    resolve_device,
+)
 from pixel_ui.model.text_encoder import TinyPromptEncoder
 from pixel_ui.model.tokenizer import DEFAULT_SYNONYMS, PromptTokenizer
 from pixel_ui.model.unet64 import ConditionalUNet64
@@ -62,23 +66,30 @@ class TrainConfig:
     out_path: Union[str, Path] = Path("checkpoints/ui64_flow.pt")
     custom_dir: Optional[Union[str, Path]] = None
     resume_from: Optional[Union[str, Path]] = None
-    epochs: int = 35
-    batch_size: int = 32
-    lr: float = 4e-4
-    min_lr: float = 2e-5
+    upgrade_from: Optional[Union[str, Path]] = None
+    epochs: int = 28
+    batch_size: int = 24
+    lr: float = 3.5e-4
+    min_lr: float = 1.5e-5
     weight_decay: float = 1e-4
     cfg_drop_prob: float = 0.12
-    ema_decay: float = 0.995
+    ref_drop_prob: float = 0.10
+    ema_decay: float = 0.996
     grad_clip: float = 1.0
-    base_channels: int = 48
-    d_model: int = 192
-    vocab_size: int = 1024
-    max_len: int = 24
+    base_channels: int = 64
+    blocks_per_stage: int = 2
+    d_model: int = 256
+    emb_dim: Optional[int] = None
+    n_heads: int = 8
+    n_text_layers: int = 4
+    vocab_size: int = 1536
+    max_len: int = 36
     seed: int = 42
     device: Optional[str] = None
     log_every_epochs: int = 1
-    custom_target_share: float = 0.20
+    custom_target_share: float = 0.18
     max_custom_multiplier: float = 50.0
+    grad_loss_weight: float = 0.25
 
 
 @dataclass
@@ -100,8 +111,12 @@ def compute_flow_loss(
     attn_mask: torch.Tensor,
     t: Optional[torch.Tensor] = None,
     noise: Optional[torch.Tensor] = None,
+    grad_loss_weight: float = 0.25,
+    ref_x: Optional[torch.Tensor] = None,
+    ref_mask: Optional[torch.Tensor] = None,
+    part_id: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Compute foreground- and edge-weighted Rectified-Flow velocity MSE loss."""
+    """Compute foreground/edge-weighted Rectified-Flow velocity MSE + crispness gradient loss."""
     bsz = x_0.shape[0]
     device = x_0.device
 
@@ -117,19 +132,103 @@ def compute_flow_loss(
     x_t = (1.0 - t_4d) * x_0 + t_4d * z
     v_target = z - x_0
 
-    v_pred = unet(x_t, t, token_seq, pooled_cond, attn_mask)
+    v_pred = unet(
+        x_t,
+        t,
+        token_seq,
+        pooled_cond,
+        attn_mask,
+        ref_x=ref_x,
+        ref_mask=ref_mask,
+        part_id=part_id,
+    )
 
     with torch.no_grad():
         fg = (x_0[:, 3:4] > 0.0).to(dtype=x_0.dtype)
-        dx = (x_0[:, :, :, 1:] - x_0[:, :, :, :-1]).abs().mean(dim=1, keepdim=True)
-        dy = (x_0[:, :, 1:, :] - x_0[:, :, :-1, :]).abs().mean(dim=1, keepdim=True)
-        grad_mag = F.pad(dx, (0, 1, 0, 0)) + F.pad(dy, (0, 0, 0, 1))
+        dx_abs = (x_0[:, :, :, 1:] - x_0[:, :, :, :-1]).abs().mean(dim=1, keepdim=True)
+        dy_abs = (x_0[:, :, 1:, :] - x_0[:, :, :-1, :]).abs().mean(dim=1, keepdim=True)
+        grad_mag = F.pad(dx_abs, (0, 1, 0, 0)) + F.pad(dy_abs, (0, 0, 0, 1))
         edge = (grad_mag > 0.15).to(dtype=x_0.dtype)
         weights = 1.0 + 0.75 * fg + 1.5 * edge
         weights = weights / weights.mean().clamp(min=1e-6)
 
-    sq_err = (v_pred - v_target).pow(2)
-    return (sq_err * weights).mean()
+    vel_loss = ((v_pred - v_target).pow(2) * weights).mean()
+
+    if grad_loss_weight > 0.0:
+        # Implied clean image x0_pred = x_t - t * v_pred; match multi-scale (1px + 2px) crisp transitions
+        x0_pred = x_t - t_4d * v_pred
+        sharp_w = (1.0 - t_4d).pow(2)
+        dx1 = ((x0_pred[:, :, :, 1:] - x0_pred[:, :, :, :-1]) - (x_0[:, :, :, 1:] - x_0[:, :, :, :-1])).abs()
+        dy1 = ((x0_pred[:, :, 1:, :] - x0_pred[:, :, :-1, :]) - (x_0[:, :, 1:, :] - x_0[:, :, :-1, :])).abs()
+        grad_1px = 0.5 * ((dx1 * sharp_w).mean() + (dy1 * sharp_w).mean())
+
+        dx2 = ((x0_pred[:, :, :, 2:] - x0_pred[:, :, :, :-2]) - (x_0[:, :, :, 2:] - x_0[:, :, :, :-2])).abs()
+        dy2 = ((x0_pred[:, :, 2:, :] - x0_pred[:, :, :-2, :]) - (x_0[:, :, 2:, :] - x_0[:, :, :-2, :])).abs()
+        grad_2px = 0.5 * ((dx2 * sharp_w).mean() + (dy2 * sharp_w).mean())
+
+        grad_loss = 0.75 * grad_1px + 0.25 * grad_2px
+        return vel_loss + float(grad_loss_weight) * grad_loss
+
+    return vel_loss
+
+
+def transfer_v2_to_v3_weights(
+    src_payload: Dict[str, Any],
+    text_encoder: TinyPromptEncoder,
+    unet: ConditionalUNet64,
+) -> Tuple[int, int]:
+    """Warm-start a v3 `(text_encoder, unet)` from a trained v2 checkpoint payload.
+
+    Preserves all matching layers verbatim and expands `in_conv.weight` with zero-initialized
+    `ref_x` + `ref_mask` channels so step-0 anchor predictions match the v2 checkpoint cleanly.
+    """
+    src_te = src_payload.get("ema_text_encoder_state_dict", src_payload["text_encoder_state_dict"])
+    src_un = src_payload.get("ema_unet_state_dict", src_payload["unet_state_dict"])
+
+    te_copied = 0
+    dst_te = text_encoder.state_dict()
+    for k, src_w in src_te.items():
+        if k in dst_te and dst_te[k].shape == src_w.shape:
+            dst_te[k] = src_w.to(device=dst_te[k].device, dtype=dst_te[k].dtype)
+            te_copied += 1
+    text_encoder.load_state_dict(dst_te, strict=False)
+
+    un_copied = 0
+    dst_un = unet.state_dict()
+    for k, src_w in src_un.items():
+        if k not in dst_un:
+            continue
+        dst_w = dst_un[k]
+        if dst_w.shape == src_w.shape:
+            dst_un[k] = src_w.to(device=dst_w.device, dtype=dst_w.dtype)
+            un_copied += 1
+        elif k == "in_conv.weight" and unet.use_ref_cond:
+            # v2 layout: [x(4), coords(C_coord)] -> v3 layout: [x(4), ref_x(4), ref_mask(1), coords(C_coord)]
+            in_ch = unet.in_channels
+            coord_ch = unet.coord_channels
+            if (
+                src_w.ndim == 4
+                and dst_w.ndim == 4
+                and src_w.shape[0] == dst_w.shape[0]
+                and src_w.shape[1] == (in_ch + coord_ch)
+                and dst_w.shape[1] == (2 * in_ch + 1 + coord_ch)
+                and src_w.shape[2:] == dst_w.shape[2:]
+            ):
+                expanded = torch.zeros_like(dst_w)
+                src_cast = src_w.to(device=dst_w.device, dtype=dst_w.dtype)
+                expanded[:, :in_ch] = src_cast[:, :in_ch]
+                expanded[:, 2 * in_ch + 1 :] = src_cast[:, in_ch:]
+                dst_un[k] = expanded
+                un_copied += 1
+
+    # Initialize new part embeddings near zero for smooth warm-start adaptation
+    if "part_emb.weight" in dst_un and "part_emb.weight" not in src_un:
+        nn.init.normal_(dst_un["part_emb.weight"], mean=0.0, std=1e-3)
+    if "part_cond_token.weight" in dst_un and "part_cond_token.weight" not in src_un:
+        nn.init.normal_(dst_un["part_cond_token.weight"], mean=0.0, std=1e-3)
+
+    unet.load_state_dict(dst_un, strict=False)
+    return te_copied, un_copied
 
 
 def _save_checkpoint_atomic(
@@ -144,8 +243,13 @@ def _save_checkpoint_atomic(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
 
+    ckpt_format = (
+        "pixel_ui_flow64_v3"
+        if (unet.use_ref_cond or unet.num_part_types > 0)
+        else "pixel_ui_flow64_v2"
+    )
     payload = {
-        "format": "pixel_ui_flow64_v1",
+        "format": ckpt_format,
         "tokenizer": tokenizer.to_dict(),
         "text_encoder_config": text_encoder.get_config(),
         "unet_config": unet.get_config(),
@@ -180,8 +284,12 @@ def train_flow_model(
         # Avoid multi-GB cuDNN workspace spikes on 4 GB VRAM GPUs
         torch.backends.cudnn.benchmark = False
 
-    # Initialize or resume tokenizer & models
+    # Initialize, resume, or warm-start upgrade (v2 -> v3) tokenizer & models
+    if config.resume_from is not None and config.upgrade_from is not None:
+        raise ValueError("Specify either resume_from or upgrade_from, not both")
+
     resume_payload: Optional[Dict[str, Any]] = None
+    upgrade_payload: Optional[Dict[str, Any]] = None
     if config.resume_from is not None:
         resume_path = Path(config.resume_from)
         if not resume_path.is_file():
@@ -190,16 +298,26 @@ def train_flow_model(
             resume_payload = torch.load(resume_path, map_location="cpu", weights_only=True)
         except Exception:
             resume_payload = torch.load(resume_path, map_location="cpu", weights_only=False)
+    elif config.upgrade_from is not None:
+        upgrade_path = Path(config.upgrade_from)
+        if not upgrade_path.is_file():
+            raise FileNotFoundError(f"Upgrade source checkpoint file not found: {upgrade_path}")
+        try:
+            upgrade_payload = torch.load(upgrade_path, map_location="cpu", weights_only=True)
+        except Exception:
+            upgrade_payload = torch.load(upgrade_path, map_location="cpu", weights_only=False)
 
     prior_steps = 0
     if resume_payload is not None:
         tok_dict = dict(resume_payload["tokenizer"])
-        merged_synonyms = dict(tok_dict.get("synonyms", {}))
-        merged_synonyms.update(DEFAULT_SYNONYMS)
+        merged_synonyms = dict(DEFAULT_SYNONYMS)
+        merged_synonyms.update(tok_dict.get("synonyms", {}))
         tok_dict["synonyms"] = merged_synonyms
         tokenizer = PromptTokenizer.from_dict(tok_dict)
-        text_encoder = TinyPromptEncoder(**resume_payload["text_encoder_config"]).to(device)
-        unet = ConditionalUNet64(**resume_payload["unet_config"]).to(device)
+        te_cfg = normalize_text_encoder_config(resume_payload["text_encoder_config"])
+        text_encoder = TinyPromptEncoder(**te_cfg).to(device)
+        unet_cfg = normalize_unet_config(resume_payload["unet_config"])
+        unet = ConditionalUNet64(**unet_cfg).to(device)
         text_encoder.load_state_dict(
             resume_payload.get("ema_text_encoder_state_dict", resume_payload["text_encoder_state_dict"])
         )
@@ -207,18 +325,46 @@ def train_flow_model(
             resume_payload.get("ema_unet_state_dict", resume_payload["unet_state_dict"])
         )
         prior_steps = max(200, int(resume_payload.get("metadata", {}).get("total_steps", 200)))
+    elif upgrade_payload is not None:
+        te_cfg = normalize_text_encoder_config(upgrade_payload["text_encoder_config"])
+        un_cfg = normalize_unet_config(upgrade_payload["unet_config"])
+        # Use fresh v3 tokenizer (matching vocab_size/max_len) with all new component curated tokens
+        tokenizer = PromptTokenizer(
+            vocab_size=int(te_cfg["vocab_size"]),
+            max_len=int(te_cfg["max_len"]),
+        )
+        text_encoder = TinyPromptEncoder(**te_cfg).to(device)
+        un_cfg["use_ref_cond"] = True
+        un_cfg["num_part_types"] = None  # defaults to full len(PART_TYPES)
+        unet = ConditionalUNet64(**un_cfg).to(device)
+        te_n, un_n = transfer_v2_to_v3_weights(upgrade_payload, text_encoder, unet)
+        if verbose:
+            print(
+                f"[train] Upgraded v2->v3 from {config.upgrade_from} "
+                f"(transferred {te_n} text_encoder + {un_n} unet tensors)"
+            )
     else:
+        resolved_emb_dim = (
+            int(config.emb_dim)
+            if config.emb_dim is not None
+            else max(64, (int(config.d_model) * 5) // 4)
+        )
         tokenizer = PromptTokenizer(vocab_size=config.vocab_size, max_len=config.max_len)
         text_encoder = TinyPromptEncoder(
             vocab_size=config.vocab_size,
             max_len=config.max_len,
             d_model=config.d_model,
+            n_heads=config.n_heads,
+            n_layers=config.n_text_layers,
         ).to(device)
         unet = ConditionalUNet64(
             in_channels=4,
             out_channels=4,
             base_channels=config.base_channels,
             cond_dim=config.d_model,
+            emb_dim=resolved_emb_dim,
+            n_heads=config.n_heads,
+            blocks_per_stage=config.blocks_per_stage,
         ).to(device)
 
     dataset = PixelUIDataset(
@@ -265,11 +411,35 @@ def train_flow_model(
     )
 
     params = list(text_encoder.parameters()) + list(unet.parameters())
+    # Exclude sparse token embeddings, positional/query tables, norms, and biases from decoupled weight decay
+    decay_params: List[nn.Parameter] = []
+    no_decay_params: List[nn.Parameter] = []
+    for mod_prefix, module in (("te", text_encoder), ("unet", unet)):
+        for p_name, p in module.named_parameters():
+            if not p.requires_grad:
+                continue
+            if (
+                p.ndim < 2
+                or "token_emb" in p_name
+                or "part_emb" in p_name
+                or "part_cond_token" in p_name
+                or "pos_emb" in p_name
+                or "rel_bias" in p_name
+                or "pool_queries" in p_name
+                or "norm" in p_name
+                or "gate" in p_name
+            ):
+                no_decay_params.append(p)
+            else:
+                decay_params.append(p)
+
     optimizer = torch.optim.AdamW(
-        params,
+        [
+            {"params": decay_params, "weight_decay": config.weight_decay},
+            {"params": no_decay_params, "weight_decay": 0.0},
+        ],
         lr=config.lr,
         betas=(0.9, 0.99),
-        weight_decay=config.weight_decay,
     )
 
     total_steps = max(1, config.epochs * len(loader))
@@ -319,6 +489,19 @@ def train_flow_model(
             x_0 = batch["image"].to(device, non_blocking=True)
             token_ids = batch["token_ids"].to(device, non_blocking=True)
             attn_mask = batch["attn_mask"].to(device, non_blocking=True)
+            ref_x = batch["ref_image"].to(device, non_blocking=True) if "ref_image" in batch else None
+            has_ref = batch["has_ref"].to(device, non_blocking=True) if "has_ref" in batch else None
+            part_id = batch["part_id"].to(device, non_blocking=True) if "part_id" in batch else None
+
+            if ref_x is not None and has_ref is not None and config.ref_drop_prob > 0.0:
+                keep_ref = has_ref & (
+                    torch.rand(has_ref.shape[0], device=device) >= float(config.ref_drop_prob)
+                )
+                ref_mask: Optional[torch.Tensor] = keep_ref.to(dtype=x_0.dtype)
+            elif has_ref is not None:
+                ref_mask = has_ref.to(dtype=x_0.dtype)
+            else:
+                ref_mask = None
 
             token_ids, attn_mask = TinyPromptEncoder.apply_cfg_dropout(
                 token_ids, attn_mask, drop_prob=config.cfg_drop_prob
@@ -326,7 +509,17 @@ def train_flow_model(
 
             optimizer.zero_grad(set_to_none=True)
             token_seq, pooled_cond = text_encoder(token_ids, attn_mask)
-            loss = compute_flow_loss(unet, x_0, token_seq, pooled_cond, attn_mask)
+            loss = compute_flow_loss(
+                unet,
+                x_0,
+                token_seq,
+                pooled_cond,
+                attn_mask,
+                grad_loss_weight=config.grad_loss_weight,
+                ref_x=ref_x,
+                ref_mask=ref_mask,
+                part_id=part_id,
+            )
 
             loss.backward()
             if config.grad_clip > 0.0:
