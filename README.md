@@ -39,7 +39,13 @@ If a trained checkpoint exists at `checkpoints/ui64_flow.pt`, `./run.sh` loads i
    - **Variants** (`1` or `4`), **Guidance** (`1.0–8.0`), **Steps** (`10–50`), **Seed** (`-1` = random).
    - **Crisp Pixel Polish**: Enforces binary alpha (`0`/`255`), removes isolated 1px specks, and snaps colors without re-running the GPU.
    - **Horizontal Symmetry**: Enforces left-right symmetry on symmetric parts (automatically bypassed on asymmetric states like `checkbox_on` and `toggle_off`/`toggle_on`).
-5. Click **`Generate 64x64`**, switch between generated states/parts (and **Composite** preview for Bars/Sliders), then click **`Save 64x64 PNG...`** or **`Save All Parts...`**.
+5. Click **`Generate 64×64`**, switch between generated states/parts (and **Composite** preview for Bars/Sliders), then click **`Save 64x64 PNG...`**, **`Save All Parts...`**, or **`+ Add Part to Atlas`** / **`+ Add All Parts to Atlas`**.
+
+### Using the Built-in Atlas Builder Tab
+Switch to **`Atlas Builder`** in the top Studio header to combine multiple `64×64` UI assets into a single sprite atlas:
+1. **Add Assets**: Click **`+ Add 64x64 PNG(s)...`** to import existing PNG files from disk, or send newly generated parts straight from the **Generator** tab.
+2. **Arrange with Live Preview**: Click and **drag any `64×64` tile** directly on the merged preview canvas to move it to an empty cell (green highlight) or swap it with another tile (gold highlight), or use the **▲ ◀ ▶ ▼** nudge pad, **Duplicate**, **Remove**, and **Auto-Pack**.
+3. **Customize Grid & Export**: Adjust **Cols**, **Rows**, **Pad (px)**, **Zoom** (`1×–4×`), and **Grid** overlay, rename any selected sprite for clean metadata, and click **`Export Atlas PNG...`** to save the merged RGBA PNG (plus an optional `<name>_atlas.json` sprite coordinate manifest).
 
 ---
 

@@ -1,4 +1,4 @@
-"""Minimal featherweight GTK 3 window for 64x64 multi-component pixel-art UI generation.
+"""Modern featherweight GTK 3 Studio window for 64x64 multi-component UI generation & Atlas building.
 
 Zero continuous timers, zero animation loops, zero live slider recomputations.
 GPU/CPU runs strictly on explicit user clicks ('Generate 64x64' or 'Quick Bootstrap & Train').
@@ -14,12 +14,11 @@ from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import cairo
 import gi
-import numpy as np
 from PIL import Image
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
-from gi.repository import Gdk, GLib, Gtk  # noqa: E402
+from gi.repository import GLib, Gtk  # noqa: E402
 
 from pixel_ui.cli import default_project_path  # noqa: E402
 from pixel_ui.components import (  # noqa: E402
@@ -44,6 +43,12 @@ from pixel_ui.model.flow_sampler import (  # noqa: E402
 )
 from pixel_ui.model.trainer import TrainConfig, train_flow_model  # noqa: E402
 from pixel_ui.postprocess.pixel_polish import polish_pixel_ui  # noqa: E402
+from pixel_ui.ui.atlas_view import AtlasBuilderView  # noqa: E402
+from pixel_ui.ui.cairo_utils import (  # noqa: E402
+    build_checkerboard_pattern,
+    pil_rgba_to_cairo_surface,
+)
+from pixel_ui.ui.theme import apply_studio_theme  # noqa: E402
 
 # Keep index 0 & 1 aligned with classic presets (index 1 -> combo active 2 has "pastel")
 GUI_PRESETS: List[Tuple[str, str, str, str, str, str]] = [
@@ -99,62 +104,8 @@ _PART_DISPLAY_NAMES: Dict[str, str] = {
 }
 
 
-def pil_rgba_to_cairo_surface(image: Image.Image) -> cairo.ImageSurface:
-    """Convert a PIL Image into an owned Cairo ARGB32 surface (premultiplied native endian)."""
-    rgba_img = image.convert("RGBA")
-    rgba = np.frombuffer(rgba_img.tobytes(), dtype=np.uint8).reshape(
-        (rgba_img.height, rgba_img.width, 4)
-    )
-    height, width = rgba.shape[:2]
-
-    alpha = rgba[:, :, 3:4].astype(np.uint16)
-    r = ((rgba[:, :, 0:1].astype(np.uint16) * alpha + 127) // 255).astype(np.uint8)
-    g = ((rgba[:, :, 1:2].astype(np.uint16) * alpha + 127) // 255).astype(np.uint8)
-    b = ((rgba[:, :, 2:3].astype(np.uint16) * alpha + 127) // 255).astype(np.uint8)
-    a = rgba[:, :, 3:4]
-
-    if sys.byteorder == "little":
-        native_bytes = np.concatenate([b, g, r, a], axis=2)
-    else:
-        native_bytes = np.concatenate([a, r, g, b], axis=2)
-
-    buf = bytearray(np.ascontiguousarray(native_bytes).tobytes())
-    stride = cairo.ImageSurface.format_stride_for_width(cairo.FORMAT_ARGB32, width)
-    temp_surface = cairo.ImageSurface.create_for_data(
-        buf, cairo.FORMAT_ARGB32, width, height, stride
-    )
-
-    owned = cairo.ImageSurface(cairo.FORMAT_ARGB32, width, height)
-    ctx = cairo.Context(owned)
-    ctx.set_operator(cairo.OPERATOR_SOURCE)
-    ctx.set_source_surface(temp_surface, 0, 0)
-    ctx.paint()
-    return owned
-
-
-def build_checkerboard_pattern(tile_px: int = 8) -> cairo.SurfacePattern:
-    """Build a tiny 2x2 dark checkerboard pattern tiled in hardware via EXTEND_REPEAT."""
-    size = tile_px * 2
-    surf = cairo.ImageSurface(cairo.FORMAT_RGB24, size, size)
-    ctx = cairo.Context(surf)
-
-    ctx.set_source_rgb(0.13, 0.14, 0.16)
-    ctx.rectangle(0, 0, size, size)
-    ctx.fill()
-
-    ctx.set_source_rgb(0.19, 0.20, 0.23)
-    ctx.rectangle(tile_px, 0, tile_px, tile_px)
-    ctx.rectangle(0, tile_px, tile_px, tile_px)
-    ctx.fill()
-
-    pattern = cairo.SurfacePattern(surf)
-    pattern.set_extend(cairo.EXTEND_REPEAT)
-    pattern.set_filter(cairo.FILTER_NEAREST)
-    return pattern
-
-
 class PixelUIWindow(Gtk.Window):
-    """Compact GTK 3 prompt-to-64x64 multi-component UI generator window."""
+    """Dark pixel-art Studio GTK 3 window combining 64x64 UI Component Generator & Atlas Builder."""
 
     def __init__(
         self,
@@ -162,9 +113,11 @@ class PixelUIWindow(Gtk.Window):
         data_dir: Optional[Union[str, Path]] = None,
         custom_dir: Optional[Union[str, Path]] = None,
     ) -> None:
-        super().__init__(title="PixelUI-64 Component Studio")
-        self.set_default_size(740, 680)
-        self.set_border_width(12)
+        super().__init__(title="PixelUI-64 Studio")
+        apply_studio_theme()
+        self.get_style_context().add_class("studio-window")
+        self.set_default_size(940, 680)
+        self.set_border_width(0)
         self.set_resizable(True)
 
         self.checkpoint_path = (
@@ -218,47 +171,129 @@ class PixelUIWindow(Gtk.Window):
         return "CPU"
 
     def _build_widgets(self) -> None:
-        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=9)
-        self.add(root)
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.add(outer)
 
-        # 1. Model status bar + Quick Bootstrap & Train button
-        status_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        # ---- Top Studio Header Bar ----
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        header.get_style_context().add_class("studio-header")
+
+        brand_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        title_lbl = Gtk.Label(label="PixelUI-64 Studio")
+        title_lbl.set_xalign(0.0)
+        title_lbl.get_style_context().add_class("studio-title")
+        sub_lbl = Gtk.Label(label="64×64 Multi-Component UI Generator & Atlas Builder")
+        sub_lbl.set_xalign(0.0)
+        sub_lbl.get_style_context().add_class("studio-subtitle")
+        brand_box.pack_start(title_lbl, False, False, 0)
+        brand_box.pack_start(sub_lbl, False, False, 0)
+        header.pack_start(brand_box, False, False, 0)
+
+        # Segmented workspace tab buttons (Generator | Atlas Builder)
+        tab_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        tab_box.set_valign(Gtk.Align.CENTER)
+        self.tab_gen_button = Gtk.Button(label="Generator")
+        self.tab_gen_button.get_style_context().add_class("tab-btn")
+        self.tab_gen_button.get_style_context().add_class("tab-active")
+        self.tab_gen_button.connect("clicked", lambda _b: self.switch_tab("generator"))
+
+        self.tab_atlas_button = Gtk.Button(label="Atlas Builder (0)")
+        self.tab_atlas_button.get_style_context().add_class("tab-btn")
+        self.tab_atlas_button.connect("clicked", lambda _b: self.switch_tab("atlas"))
+
+        tab_box.pack_start(self.tab_gen_button, False, False, 0)
+        tab_box.pack_start(self.tab_atlas_button, False, False, 0)
+        header.pack_start(tab_box, False, False, 8)
+
+        # Model status pill + Quick Bootstrap & Train
         self.model_status_label = Gtk.Label(label="Checking checkpoint...")
         self.model_status_label.set_xalign(0.0)
         self.model_status_label.set_hexpand(True)
-        self.model_status_label.set_max_width_chars(46)
+        self.model_status_label.set_max_width_chars(38)
         self.model_status_label.set_ellipsize(3)  # PANGO_ELLIPSIZE_END
+        self.model_status_label.get_style_context().add_class("status-pill")
 
         self.train_button = Gtk.Button(label="Quick Bootstrap & Train")
+        self.train_button.set_valign(Gtk.Align.CENTER)
         self.train_button.set_tooltip_text(
             "Build 64x64 multi-component UI dataset (if missing) + train checkpoint in background"
         )
         self.train_button.connect("clicked", self._on_quick_train_clicked)
 
-        status_row.pack_start(self.model_status_label, True, True, 0)
-        status_row.pack_end(self.train_button, False, False, 0)
-        root.pack_start(status_row, False, False, 0)
+        header.pack_start(self.model_status_label, True, True, 0)
+        header.pack_end(self.train_button, False, False, 0)
+        outer.pack_start(header, False, False, 0)
 
+        # Training progress bar (hidden at idle)
         self.progress_bar = Gtk.ProgressBar()
         self.progress_bar.set_show_text(True)
+        self.progress_bar.set_margin_start(12)
+        self.progress_bar.set_margin_end(12)
+        self.progress_bar.set_margin_top(6)
         self.progress_bar.set_no_show_all(True)
         self.progress_bar.hide()
-        root.pack_start(self.progress_bar, False, False, 0)
+        outer.pack_start(self.progress_bar, False, False, 0)
 
-        root.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 0)
+        # ---- Main Stack: Generator Page & Atlas Builder Page ----
+        self.main_stack = Gtk.Stack()
+        self.main_stack.set_transition_type(Gtk.StackTransitionType.NONE)
+        self.main_stack.set_homogeneous(False)
+        self.main_stack.set_border_width(12)
 
-        # 2. Component selector + dedicated contextual options sub-row (prevents width jumps)
+        gen_page = self._build_generator_page()
+        self.atlas_view = AtlasBuilderView(
+            parent_window=self,
+            on_change=self._on_atlas_count_changed,
+        )
+
+        self.main_stack.add_named(gen_page, "generator")
+        self.main_stack.add_named(self.atlas_view, "atlas")
+        outer.pack_start(self.main_stack, True, True, 0)
+        outer.show_all()
+        self.main_stack.set_visible_child_name("generator")
+
+    def _build_generator_page(self) -> Gtk.Box:
+        """Build the balanced 2-column Generator workspace (Left: Controls, Right: Preview & Export)."""
+        page = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+        page.set_hexpand(True)
+        page.set_vexpand(True)
+
+        # ==== LEFT COLUMN: Controls ====
+        left_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        left_col.set_size_request(450, -1)
+        left_col.set_hexpand(True)
+
+        # Card 1: Component & Contextual Options
+        comp_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        comp_card.get_style_context().add_class("studio-card")
+
+        lbl_comp = Gtk.Label(label="COMPONENT & PRESET")
+        lbl_comp.set_xalign(0.0)
+        lbl_comp.get_style_context().add_class("card-title")
+        comp_card.pack_start(lbl_comp, False, False, 0)
+
         comp_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         comp_row.pack_start(Gtk.Label(label="Component:"), False, False, 0)
-
         self.component_combo = Gtk.ComboBoxText()
         for c_key in COMPONENT_TYPES:
             self.component_combo.append(c_key, COMPONENT_SPECS[c_key].display_name)
         self.component_combo.set_active_id("button")
         self.component_combo.connect("changed", self._on_component_changed)
         comp_row.pack_start(self.component_combo, True, True, 0)
-        root.pack_start(comp_row, False, False, 0)
+        comp_card.pack_start(comp_row, False, False, 0)
 
+        preset_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        preset_row.pack_start(Gtk.Label(label="Preset:"), False, False, 0)
+        self.preset_combo = Gtk.ComboBoxText()
+        self.preset_combo.append_text("Sample Presets...")
+        for label, *_ in GUI_PRESETS:
+            self.preset_combo.append_text(label)
+        self.preset_combo.set_active(0)
+        self.preset_combo.connect("changed", self._on_preset_changed)
+        preset_row.pack_start(self.preset_combo, True, True, 0)
+        comp_card.pack_start(preset_row, False, False, 0)
+
+        # Contextual options sub-row (never widens left_col beyond 450px)
         self.comp_opts_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         self.comp_opts_row.set_no_show_all(True)
 
@@ -293,23 +328,21 @@ class PixelUIWindow(Gtk.Window):
         self.include_slider_fill_check.set_active(True)
         self.comp_opts_row.pack_start(self.include_slider_fill_check, False, False, 0)
 
-        root.pack_start(self.comp_opts_row, False, False, 0)
+        comp_card.pack_start(self.comp_opts_row, False, False, 0)
+        left_col.pack_start(comp_card, False, False, 0)
 
-        # 3. Primary stylistic prompt + Preset dropdown
-        prompt_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        # Card 2: Prompts
+        prompt_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        prompt_card.get_style_context().add_class("studio-card")
+
+        lbl_pr = Gtk.Label(label="STYLE PROMPTS")
+        lbl_pr.set_xalign(0.0)
+        lbl_pr.get_style_context().add_class("card-title")
+        prompt_card.pack_start(lbl_pr, False, False, 0)
+
         self.primary_label = Gtk.Label(label="Primary Style Prompt:")
         self.primary_label.set_xalign(0.0)
-
-        self.preset_combo = Gtk.ComboBoxText()
-        self.preset_combo.append_text("Sample Presets...")
-        for label, *_ in GUI_PRESETS:
-            self.preset_combo.append_text(label)
-        self.preset_combo.set_active(0)
-        self.preset_combo.connect("changed", self._on_preset_changed)
-
-        prompt_header.pack_start(self.primary_label, False, False, 0)
-        prompt_header.pack_end(self.preset_combo, False, False, 0)
-        root.pack_start(prompt_header, False, False, 0)
+        prompt_card.pack_start(self.primary_label, False, False, 0)
 
         self.prompt_entry = Gtk.Entry()
         self.prompt_entry.set_placeholder_text(
@@ -317,9 +350,8 @@ class PixelUIWindow(Gtk.Window):
         )
         self.prompt_entry.set_text(COMPONENT_SPECS["button"].default_primary_prompt)
         self.prompt_entry.connect("activate", self._on_generate_clicked)
-        root.pack_start(self.prompt_entry, False, False, 0)
+        prompt_card.pack_start(self.prompt_entry, False, False, 0)
 
-        # 4. Contextual Secondary Prompt (Fill / Accent)
         self.secondary_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         self.secondary_box.set_no_show_all(True)
         self.secondary_label = Gtk.Label(label="Secondary Fill / Accent Prompt:")
@@ -331,129 +363,243 @@ class PixelUIWindow(Gtk.Window):
         self.secondary_entry.connect("activate", self._on_generate_clicked)
         self.secondary_box.pack_start(self.secondary_label, False, False, 0)
         self.secondary_box.pack_start(self.secondary_entry, False, False, 0)
-        root.pack_start(self.secondary_box, False, False, 0)
+        prompt_card.pack_start(self.secondary_box, False, False, 0)
 
-        # 5. Compact generation options row (SpinButtons & ComboBox only — zero continuous sliders)
-        opts_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        left_col.pack_start(prompt_card, False, False, 0)
 
-        opts_row.pack_start(Gtk.Label(label="Variants:"), False, False, 0)
+        # Card 3: Generation Parameters
+        opts_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        opts_card.get_style_context().add_class("studio-card")
+
+        lbl_opt = Gtk.Label(label="SAMPLING & POLISH")
+        lbl_opt.set_xalign(0.0)
+        lbl_opt.get_style_context().add_class("card-title")
+        opts_card.pack_start(lbl_opt, False, False, 0)
+
+        opts_grid = Gtk.Grid()
+        opts_grid.set_row_spacing(6)
+        opts_grid.set_column_spacing(10)
+
+        lbl_v = Gtk.Label(label="Variants:")
+        lbl_v.set_xalign(0.0)
         self.variants_combo = Gtk.ComboBoxText()
         self.variants_combo.append_text("1")
         self.variants_combo.append_text("4")
         self.variants_combo.set_active(0)
-        opts_row.pack_start(self.variants_combo, False, False, 0)
 
-        opts_row.pack_start(Gtk.Label(label="Guidance:"), False, False, 0)
+        lbl_g = Gtk.Label(label="Guidance:")
+        lbl_g.set_xalign(0.0)
         self.guidance_spin = Gtk.SpinButton.new_with_range(1.0, 8.0, 0.5)
         self.guidance_spin.set_digits(1)
         self.guidance_spin.set_value(3.5)
-        opts_row.pack_start(self.guidance_spin, False, False, 0)
 
-        opts_row.pack_start(Gtk.Label(label="Steps:"), False, False, 0)
+        lbl_st = Gtk.Label(label="Steps:")
+        lbl_st.set_xalign(0.0)
         self.steps_spin = Gtk.SpinButton.new_with_range(10, 50, 5)
         self.steps_spin.set_digits(0)
         self.steps_spin.set_value(25)
-        opts_row.pack_start(self.steps_spin, False, False, 0)
 
-        opts_row.pack_start(Gtk.Label(label="Seed:"), False, False, 0)
+        lbl_sd = Gtk.Label(label="Seed:")
+        lbl_sd.set_xalign(0.0)
         self.seed_spin = Gtk.SpinButton.new_with_range(-1, 9999999, 1)
         self.seed_spin.set_digits(0)
         self.seed_spin.set_value(-1)
         self.seed_spin.set_tooltip_text("-1 for random seed")
-        opts_row.pack_start(self.seed_spin, False, False, 0)
 
-        root.pack_start(opts_row, False, False, 0)
+        opts_grid.attach(lbl_v, 0, 0, 1, 1)
+        opts_grid.attach(self.variants_combo, 1, 0, 1, 1)
+        opts_grid.attach(lbl_g, 2, 0, 1, 1)
+        opts_grid.attach(self.guidance_spin, 3, 0, 1, 1)
+        opts_grid.attach(lbl_st, 0, 1, 1, 1)
+        opts_grid.attach(self.steps_spin, 1, 1, 1, 1)
+        opts_grid.attach(lbl_sd, 2, 1, 1, 1)
+        opts_grid.attach(self.seed_spin, 3, 1, 1, 1)
+        opts_card.pack_start(opts_grid, False, False, 0)
 
-        checks_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
         self.polish_check = Gtk.CheckButton(label="Crisp Pixel Polish (Hard Alpha + Palette Snap)")
         self.polish_check.set_active(True)
         self.polish_check.connect("toggled", self._on_polish_toggled)
 
-        self.symmetry_check = Gtk.CheckButton(label="Horizontal Symmetry")
+        self.symmetry_check = Gtk.CheckButton(label="Horizontal Symmetry (Symmetric Parts)")
         self.symmetry_check.set_active(False)
 
-        checks_row.pack_start(self.polish_check, False, False, 0)
-        checks_row.pack_start(self.symmetry_check, False, False, 0)
-        root.pack_start(checks_row, False, False, 0)
+        opts_card.pack_start(self.polish_check, False, False, 0)
+        opts_card.pack_start(self.symmetry_check, False, False, 0)
+        left_col.pack_start(opts_card, False, False, 0)
 
-        # 6. Static Nearest-Neighbor Preview + Part/State Selector + Variant Selector
-        preview_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+        # Primary Generate CTA
+        self.generate_button = Gtk.Button(label="Generate 64×64")
+        self.generate_button.set_size_request(-1, 44)
+        self.generate_button.get_style_context().add_class("primary-action")
+        self.generate_button.connect("clicked", self._on_generate_clicked)
+        left_col.pack_end(self.generate_button, False, False, 0)
+
+        page.pack_start(left_col, True, True, 0)
+
+        # ==== RIGHT COLUMN: Preview, States & Export ====
+        right_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        right_card.get_style_context().add_class("studio-card")
+        right_card.set_size_request(420, -1)
+
+        prev_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        lbl_prev = Gtk.Label(label="PIXEL-PERFECT PREVIEW (64×64)")
+        lbl_prev.set_xalign(0.0)
+        lbl_prev.get_style_context().add_class("card-title")
+        prev_hdr.pack_start(lbl_prev, True, True, 0)
+        right_card.pack_start(prev_hdr, False, False, 0)
+
+        # Top preview area: 4x Nearest + right mini sidebar (1x + Candidates)
+        preview_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
         preview_row.set_halign(Gtk.Align.CENTER)
 
-        main_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        main_frame = Gtk.Frame(label=" 4x Nearest Preview (64x64) ")
+        well_4x = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        well_4x.get_style_context().add_class("preview-well")
         self.preview_area_4x = Gtk.DrawingArea()
         self.preview_area_4x.set_size_request(256, 256)
         self.preview_area_4x.connect("draw", self._on_draw_4x)
-        main_frame.add(self.preview_area_4x)
-        main_col.pack_start(main_frame, False, False, 0)
+        well_4x.pack_start(self.preview_area_4x, False, False, 0)
+        preview_row.pack_start(well_4x, False, False, 0)
 
-        # Dynamic Parts / States switcher bar
-        self.parts_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-        self.parts_box.set_halign(Gtk.Align.CENTER)
-        self.part_buttons: Dict[str, Gtk.Button] = {}
-        main_col.pack_start(self.parts_box, False, False, 0)
+        mini_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        mini_col.set_valign(Gtk.Align.START)
 
-        preview_row.pack_start(main_col, False, False, 0)
+        lbl_1x = Gtk.Label(label="1× ACTUAL")
+        lbl_1x.set_xalign(0.5)
+        lbl_1x.get_style_context().add_class("card-title")
+        mini_col.pack_start(lbl_1x, False, False, 0)
 
-        side_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-
-        actual_frame = Gtk.Frame(label=" 1x (64x64) ")
-        actual_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        actual_box.set_border_width(8)
+        well_1x = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        well_1x.get_style_context().add_class("preview-well")
+        well_1x.set_halign(Gtk.Align.CENTER)
         self.preview_area_1x = Gtk.DrawingArea()
         self.preview_area_1x.set_size_request(64, 64)
-        self.preview_area_1x.set_halign(Gtk.Align.CENTER)
         self.preview_area_1x.connect("draw", self._on_draw_1x)
-        actual_box.pack_start(self.preview_area_1x, False, False, 0)
-        actual_frame.add(actual_box)
-        side_col.pack_start(actual_frame, False, False, 0)
+        well_1x.pack_start(self.preview_area_1x, False, False, 0)
+        mini_col.pack_start(well_1x, False, False, 0)
 
-        variants_frame = Gtk.Frame(label=" Candidate ")
+        lbl_cand = Gtk.Label(label="CANDIDATES")
+        lbl_cand.set_xalign(0.5)
+        lbl_cand.get_style_context().add_class("card-title")
+        mini_col.pack_start(lbl_cand, False, False, 2)
+
         variants_grid = Gtk.Grid()
         variants_grid.set_row_spacing(4)
         variants_grid.set_column_spacing(4)
-        variants_grid.set_border_width(6)
+        variants_grid.set_halign(Gtk.Align.CENTER)
         self.variant_buttons: List[Gtk.Button] = []
         for idx in range(4):
             btn = Gtk.Button(label=f"#{idx + 1}")
-            btn.set_size_request(52, 34)
+            btn.set_size_request(48, 32)
             btn.set_sensitive(False)
             btn.connect("clicked", self._on_variant_selected, idx)
             variants_grid.attach(btn, idx % 2, idx // 2, 1, 1)
             self.variant_buttons.append(btn)
-        variants_frame.add(variants_grid)
-        side_col.pack_start(variants_frame, False, False, 0)
+        mini_col.pack_start(variants_grid, False, False, 0)
 
-        self.info_label = Gtk.Label(label="Ready (64x64 RGBA)")
+        preview_row.pack_start(mini_col, False, False, 0)
+        right_card.pack_start(preview_row, False, False, 0)
+
+        # Parts / States chip bar
+        self.parts_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.parts_box.set_halign(Gtk.Align.CENTER)
+        self.part_buttons: Dict[str, Gtk.Button] = {}
+        right_card.pack_start(self.parts_box, False, False, 0)
+
+        # Info status pill
+        self.info_label = Gtk.Label(label="Ready (64×64 RGBA)")
         self.info_label.set_xalign(0.0)
         self.info_label.set_line_wrap(True)
-        self.info_label.set_max_width_chars(24)
-        side_col.pack_start(self.info_label, False, False, 0)
+        self.info_label.set_max_width_chars(44)
+        self.info_label.get_style_context().add_class("status-pill")
+        right_card.pack_start(self.info_label, False, False, 0)
 
-        preview_row.pack_start(side_col, False, False, 0)
-        root.pack_start(preview_row, True, True, 0)
+        right_card.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 2)
 
-        # 7. Action buttons
-        action_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        self.generate_button = Gtk.Button(label="Generate 64x64")
-        self.generate_button.set_size_request(180, 38)
-        self.generate_button.connect("clicked", self._on_generate_clicked)
-
+        # Export & Send-to-Atlas buttons
+        save_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.save_button = Gtk.Button(label="Save 64x64 PNG...")
-        self.save_button.set_size_request(150, 38)
+        self.save_button.set_size_request(-1, 34)
         self.save_button.set_sensitive(False)
         self.save_button.connect("clicked", self._on_save_clicked)
 
         self.save_set_button = Gtk.Button(label="Save All Parts...")
-        self.save_set_button.set_size_request(140, 38)
+        self.save_set_button.set_size_request(-1, 34)
         self.save_set_button.set_sensitive(False)
         self.save_set_button.connect("clicked", self._on_save_set_clicked)
 
-        action_row.pack_start(self.generate_button, True, True, 0)
-        action_row.pack_start(self.save_button, False, False, 0)
-        action_row.pack_start(self.save_set_button, False, False, 0)
-        root.pack_start(action_row, False, False, 0)
+        save_row.pack_start(self.save_button, True, True, 0)
+        save_row.pack_start(self.save_set_button, True, True, 0)
+        right_card.pack_start(save_row, False, False, 0)
+
+        atlas_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.send_part_atlas_button = Gtk.Button(label="+ Add Part to Atlas")
+        self.send_part_atlas_button.set_size_request(-1, 34)
+        self.send_part_atlas_button.set_sensitive(False)
+        self.send_part_atlas_button.get_style_context().add_class("accent-action")
+        self.send_part_atlas_button.connect("clicked", self._on_send_part_to_atlas)
+
+        self.send_all_atlas_button = Gtk.Button(label="+ Add All Parts to Atlas")
+        self.send_all_atlas_button.set_size_request(-1, 34)
+        self.send_all_atlas_button.set_sensitive(False)
+        self.send_all_atlas_button.get_style_context().add_class("accent-action")
+        self.send_all_atlas_button.connect("clicked", self._on_send_all_to_atlas)
+
+        atlas_row.pack_start(self.send_part_atlas_button, True, True, 0)
+        atlas_row.pack_start(self.send_all_atlas_button, True, True, 0)
+        right_card.pack_start(atlas_row, False, False, 0)
+
+        page.pack_end(right_card, False, False, 0)
+        return page
+
+    # ---- Tab & Atlas Integration ----
+
+    def switch_tab(self, tab_name: str) -> None:
+        if tab_name not in ("generator", "atlas"):
+            return
+        self.main_stack.set_visible_child_name(tab_name)
+        gen_ctx = self.tab_gen_button.get_style_context()
+        atl_ctx = self.tab_atlas_button.get_style_context()
+        if tab_name == "generator":
+            gen_ctx.add_class("tab-active")
+            atl_ctx.remove_class("tab-active")
+        else:
+            atl_ctx.add_class("tab-active")
+            gen_ctx.remove_class("tab-active")
+
+    def _on_atlas_count_changed(self, count: int) -> None:
+        self.tab_atlas_button.set_label(f"Atlas Builder ({count})")
+
+    def send_active_part_to_atlas(self) -> bool:
+        img = self.get_active_image()
+        if img is None:
+            return False
+        name = (
+            self.active_part_key
+            if self.active_part_key and not self.active_part_key.startswith("__")
+            else f"{self.get_selected_component()}_asset"
+        )
+        item = self.atlas_view.add_tile(name=name, image=img)
+        self.info_label.set_text(f"Sent '{item.name}' → Atlas ({item.col}, {item.row})")
+        return True
+
+    def send_active_set_to_atlas(self) -> int:
+        res = self.get_active_result()
+        if res is None or not res.parts:
+            return 0
+        named = list(res.parts.items())
+        added = self.atlas_view.add_tiles(named)
+        self.info_label.set_text(
+            f"Sent {len(added)} part(s) → Atlas Builder ({len(self.atlas_view.doc.items)} total)"
+        )
+        return len(added)
+
+    def _on_send_part_to_atlas(self, _btn: Gtk.Button) -> None:
+        self.send_active_part_to_atlas()
+
+    def _on_send_all_to_atlas(self, _btn: Gtk.Button) -> None:
+        self.send_active_set_to_atlas()
+
+    # ---- Component Control Synchronization ----
 
     def get_selected_component(self) -> str:
         return self.component_combo.get_active_id() or "button"
@@ -526,7 +672,7 @@ class PixelUIWindow(Gtk.Window):
                 self.bundle = load_model_bundle(self.checkpoint_path)
                 v_tag = "v3" if self.bundle.unet.use_ref_cond else "legacy"
                 self.model_status_label.set_text(
-                    f"Loaded: {self.checkpoint_path} [{v_tag}] ({self._device_summary()})"
+                    f"Loaded: {self.checkpoint_path.name} [{v_tag}] ({self._device_summary()})"
                 )
                 self.generate_button.set_sensitive(True)
                 return
@@ -538,7 +684,7 @@ class PixelUIWindow(Gtk.Window):
 
         self.bundle = None
         self.model_status_label.set_text(
-            f"No checkpoint at {self.checkpoint_path} ({self._device_summary()}) — click Quick Bootstrap & Train"
+            f"No checkpoint ({self._device_summary()}) — click Quick Bootstrap & Train"
         )
         self.generate_button.set_sensitive(False)
 
@@ -557,10 +703,15 @@ class PixelUIWindow(Gtk.Window):
         else:
             self.train_button.set_label("Quick Bootstrap & Train")
             self.train_button.set_sensitive(not busy)
+
         has_output = bool(self.results) or bool(self.candidates)
         self.save_button.set_sensitive((not busy) and has_output)
+        self.send_part_atlas_button.set_sensitive((not busy) and has_output)
+
         has_multi = bool(self.results) and len(self.results[self.active_index].parts) > 1
         self.save_set_button.set_sensitive((not busy) and has_multi)
+        self.send_all_atlas_button.set_sensitive((not busy) and has_output)
+
         if status_msg is not None:
             self.info_label.set_text(status_msg)
 
@@ -578,6 +729,21 @@ class PixelUIWindow(Gtk.Window):
                 self.secondary_entry.set_text(s_prompt)
             finally:
                 self._updating_preset = False
+
+    def _update_active_chip_styles(self) -> None:
+        for p_key, btn in self.part_buttons.items():
+            ctx = btn.get_style_context()
+            if p_key == self.active_part_key:
+                ctx.add_class("chip-active")
+            else:
+                ctx.remove_class("chip-active")
+
+        for idx, btn in enumerate(self.variant_buttons):
+            ctx = btn.get_style_context()
+            if idx == self.active_index and idx < len(self.results):
+                ctx.add_class("chip-active")
+            else:
+                ctx.remove_class("chip-active")
 
     def _rebuild_active_surfaces(self) -> None:
         """Rebuild Cairo surfaces & part switcher buttons for the active candidate."""
@@ -612,6 +778,8 @@ class PixelUIWindow(Gtk.Window):
                     self.parts_box.pack_start(btn, False, False, 0)
                     self.part_buttons[p_key] = btn
                 self.parts_box.show_all()
+
+        self._update_active_chip_styles()
 
         # Keep legacy candidate lists synchronized
         self.candidates = [
@@ -654,8 +822,9 @@ class PixelUIWindow(Gtk.Window):
     def _on_part_selected(self, _btn: Gtk.Button, part_key: str) -> None:
         if part_key in self._active_part_images:
             self.active_part_key = part_key
+            self._update_active_chip_styles()
             lbl = _PART_DISPLAY_NAMES.get(part_key, part_key)
-            self.info_label.set_text(f"Viewing: {lbl} (64x64 RGBA)")
+            self.info_label.set_text(f"Viewing: {lbl} (64×64 RGBA)")
             self.preview_area_4x.queue_draw()
             self.preview_area_1x.queue_draw()
 
@@ -663,7 +832,7 @@ class PixelUIWindow(Gtk.Window):
         if 0 <= index < len(self.results):
             self.active_index = index
             self._rebuild_active_surfaces()
-            self.info_label.set_text(f"Selected candidate #{index + 1} (64x64 RGBA)")
+            self.info_label.set_text(f"Selected candidate #{index + 1} (64×64 RGBA)")
 
     def _get_active_surface(self) -> Optional[cairo.ImageSurface]:
         if self.active_part_key in self._active_part_surfaces:
@@ -820,7 +989,7 @@ class PixelUIWindow(Gtk.Window):
         comp_lbl = self.results[0].component if self.results else "ui"
         self._set_busy(
             False,
-            f"{comp_lbl}: {part_count} part(s) x{len(self.results)} in {elapsed_sec:.2f}s",
+            f"{comp_lbl}: {part_count} part(s) ×{len(self.results)} in {elapsed_sec:.2f}s",
         )
         return False  # Crucial: return False so GLib never repeats idle callback
 
